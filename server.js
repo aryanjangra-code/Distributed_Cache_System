@@ -22,7 +22,6 @@ try {
     console.error("Failed to load corpus.json. Make sure the file exists.", error);
 }
 
-
 const searchLimiter = rateLimit({
     windowMs: 60 * 1000,
     max: 60, 
@@ -38,31 +37,51 @@ app.get('/api/search', searchLimiter, (req, res) => {
         return res.json({ totalResults: 0, page, totalPages: 0, results: [] });
     }
 
-    const cacheKey = `${query.toLowerCase()}-page:${page}-limit:${limit}`;
-    const cachedData = searchCache.get(cacheKey);
-    if (cachedData) {
-        console.log(`Cache HIT: Serving instant results for "${query}"`);
-        return res.json(cachedData);
-    }
-    console.log(`Cache MISS: Calculating results for "${query}"`);
+    // 1. Query Normalization
+    const normalizedQuery = query.toLowerCase().split(/\s+/).sort().join(' ');
+    const cacheKey = `${normalizedQuery}-page:${page}-limit:${limit}`;
 
-    const allResults = search(query);
-    
-    const startIndex = (page - 1) * limit;
-    const endIndex = page * limit;
-    
-    const paginatedResults = allResults.slice(startIndex, endIndex);
-
-    const finalResponse = {
-        totalResults: allResults.length,
-        page,
-        totalPages: Math.ceil(allResults.length / limit),
-        results: paginatedResults
+    // 2. Hydration Helper: Maps pointers to actual full documents
+    const hydrateResults = (pointers) => {
+        return pointers.map(pointer => {
+            const doc = documentStore.get(pointer.id);
+            return doc ? { ...doc, score: pointer.score } : { id: pointer.id, score: pointer.score, error: "Document missing" };
+        }).filter(doc => !doc.error);
     };
 
-    searchCache.set(cacheKey, finalResponse);
+    // 3. Cache Interception (Hit)
+    const cachedData = searchCache.get(cacheKey);
+    if (cachedData) {
+        console.log(`Cache HIT: Serving instant results for "${normalizedQuery}"`);
+        return res.json({
+            ...cachedData,
+            results: hydrateResults(cachedData.results)
+        });
+    }
+    
+    console.log(`Cache MISS: Calculating results for "${query}"`);
 
-    res.json(finalResponse);
+    // 4. Compute Pointers (Miss)
+    const allPointers = search(query);
+    const startIndex = (page - 1) * limit;
+    const endIndex = page * limit;
+    const paginatedPointers = allPointers.slice(startIndex, endIndex);
+
+    const cachePayload = {
+        totalResults: allPointers.length,
+        page,
+        totalPages: Math.ceil(allPointers.length / limit),
+        results: paginatedPointers
+    };
+
+    // 5. Store ONLY pointers in memory
+    searchCache.set(cacheKey, cachePayload);
+
+    // 6. Hydrate and serve
+    res.json({
+        ...cachePayload,
+        results: hydrateResults(paginatedPointers)
+    });
 });
 
 app.listen(3000, () => console.log('Search API Gateway running on port 3000'));

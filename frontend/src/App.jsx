@@ -13,22 +13,36 @@ export default function SearchInterface() {
             return;
         }
 
+        const controller = new AbortController();
+
         if (debounceTimer.current) clearTimeout(debounceTimer.current);
 
         debounceTimer.current = setTimeout(async () => {
             setLoading(true);
             try {
-                const response = await fetch(`http://localhost:3000/api/search?q=${encodeURIComponent(query)}&page=1&limit=10`);
+                const response = await fetch(
+                    `http://localhost:3000/api/search?q=${encodeURIComponent(query)}&page=1&limit=10`,
+                    { signal: controller.signal }
+                );
                 const data = await response.json();
                 setResults(data.results || []);
             } catch (error) {
-                console.error("Search request failed:", error);
+                // Ignore errors caused by our intentional abort
+                if (error.name !== 'AbortError') {
+                    console.error("Search request failed:", error);
+                }
             } finally {
-                setLoading(false);
+                // Prevent turning off loading state if a newer request is already in flight
+                if (!controller.signal.aborted) {
+                    setLoading(false);
+                }
             }
         }, 300);
 
-        return () => clearTimeout(debounceTimer.current);
+        return () => {
+            clearTimeout(debounceTimer.current);
+            controller.abort(); // Cancel the fetch if query changes or component unmounts
+        };
     }, [query]);
 
     return (
