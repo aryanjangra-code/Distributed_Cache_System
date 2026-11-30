@@ -1,11 +1,23 @@
-const STOP_WORDS = new Set(["the", "and", "is", "a", "of", "to", "in"]);
+'use strict';
+
+const STOP_WORDS = new Set([
+    'the', 'and', 'is', 'a', 'an', 'of', 'to', 'in', 'on', 'for', 'with',
+    'this', 'that', 'it', 'as', 'are', 'be', 'by', 'or', 'at', 'from'
+]);
+
+// Keep internal technical tokens like "node.js", "c++", "c#", "well-known",
+// while stripping sentence punctuation attached to token edges ("easier.", "(design)").
+const EDGE_PUNCTUATION = /^[.\-()]+|[.\-()]+$/g;
 
 function processText(text) {
+    if (typeof text !== 'string') return [];
+
     return text
         .toLowerCase()
-        .replace(/[^a-z0-9\s\.\+\-\(\)#]/g, ' ') 
-        .split(/\s+/)           
+        .replace(/[^a-z0-9\s\.\+\-\(\)#]/g, ' ')
+        .split(/\s+/)
+        .map(word => word.replace(EDGE_PUNCTUATION, ''))
         .filter(word => word.length > 0 && !STOP_WORDS.has(word));
 }
 
-module.exports = { processText };
+module.exports = { processText, STOP_WORDS };

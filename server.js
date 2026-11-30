@@ -1,87 +1,440 @@
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
 const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
-const fs = require('fs');
-const { search } = require('./search');
-const { indexDocument, documentStore } = require('./engine');
+const {
+    indexDocument,
+    removeDocument,
+    nextDocumentId,
+    getIndexStats,
+    getTermInfo,
+    documentStore
+} = require('./engine');
+const { search, normalizeQuery } = require('./search');
 const LRUCache = require('./lru');
+const AsyncCache = require('./cache');
 
-const app = express();
-app.use(cors());
+const MAX_QUERY_LENGTH = 200;
+const DEFAULT_PAGE = 1;
+const MAX_PAGE = 100000;
+const DEFAULT_LIMIT = 10;
+const MAX_LIMIT = 50;
+const MAX_CACHE_VALUE_BYTES = 64 * 1024;
 
-const searchCache = new LRUCache(50);
+// ---------- Corpus loading ----------
 
-try {
-    const rawData = fs.readFileSync('./corpus.json', 'utf8');
-    const corpus = JSON.parse(rawData);
-    
-    corpus.forEach(doc => indexDocument(doc));
-    console.log("Database size:", documentStore.size);
-    console.log(`Successfully indexed ${corpus.length} documents.`);
-} catch (error) {
-    console.error("Failed to load corpus.json. Make sure the file exists.", error);
+function loadCorpus(filePath) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    const corpus = JSON.parse(raw);
+
+    if (!Array.isArray(corpus)) {
+        throw new Error('Corpus must be a JSON array of documents');
+    }
+
+    const seenIds = new Set();
+    corpus.forEach((doc, idx) => {
+        if (doc === null || typeof doc !== 'object') {
+            throw new Error(`corpus[${idx}] is not an object`);
+        }
+        if (doc.id === undefined || doc.id === null) {
+            throw new Error(`corpus[${idx}] is missing id`);
+        }
+        if (typeof doc.title !== 'string' || typeof doc.text !== 'string') {
+            throw new Error(`corpus[${idx}] (id ${doc.id}) must have string "title" and "text"`);
+        }
+        if (seenIds.has(doc.id)) {
+            throw new Error(`corpus[${idx}] has duplicate id ${doc.id}`);
+        }
+        seenIds.add(doc.id);
+    });
+
+    return corpus;
 }
 
-const searchLimiter = rateLimit({
-    windowMs: 60 * 1000,
-    max: 60, 
-    message: { error: "Too many requests. Please try again later." }
-});
+// ---------- Helpers ----------
 
-app.get('/api/search', searchLimiter, (req, res) => {
-    const query = req.query.q || '';
-    const page = parseInt(req.query.page) || 1;
-    const limit = parseInt(req.query.limit) || 10;
+function parsePositiveInt(value, fallback, max) {
+    const n = Number.parseInt(value, 10);
+    if (!Number.isFinite(n) || n < 1) return fallback;
+    return Math.min(n, max);
+}
 
-    if (!query) {
-        return res.json({ totalResults: 0, page, totalPages: 0, results: [] });
-    }
+function roundMs(ms) {
+    return Number(ms.toFixed(3));
+}
 
-    // 1. Query Normalization
-    const normalizedQuery = query.toLowerCase().split(/\s+/).sort().join(' ');
-    const cacheKey = `${normalizedQuery}-page:${page}-limit:${limit}`;
-
-    // 2. Hydration Helper: Maps pointers to actual full documents
-    const hydrateResults = (pointers) => {
-        return pointers.map(pointer => {
-            const doc = documentStore.get(pointer.id);
-            return doc ? { ...doc, score: pointer.score } : { id: pointer.id, score: pointer.score, error: "Document missing" };
-        }).filter(doc => !doc.error);
-    };
-
-    // 3. Cache Interception (Hit)
-    const cachedData = searchCache.get(cacheKey);
-    if (cachedData) {
-        console.log(`Cache HIT: Serving instant results for "${normalizedQuery}"`);
-        return res.json({
-            ...cachedData,
-            results: hydrateResults(cachedData.results)
+function hydratePointers(pointers) {
+    const hydrated = [];
+    for (const pointer of pointers) {
+        const doc = documentStore.get(pointer.id);
+        if (!doc) continue;
+        hydrated.push({
+            id: doc.id,
+            title: doc.title,
+            text: doc.text,
+            score: pointer.score,
+            matchedTerms: pointer.matchedTerms || []
         });
     }
-    
-    console.log(`Cache MISS: Calculating results for "${query}"`);
+    return hydrated;
+}
 
-    // 4. Compute Pointers (Miss)
-    const allPointers = search(query);
-    const startIndex = (page - 1) * limit;
-    const endIndex = page * limit;
-    const paginatedPointers = allPointers.slice(startIndex, endIndex);
+// ---------- Express App Factory ----------
 
-    const cachePayload = {
-        totalResults: allPointers.length,
-        page,
-        totalPages: Math.ceil(allPointers.length / limit),
-        results: paginatedPointers
-    };
+function buildApp(
+    cache,
+    { searchRateLimit = 60, apiRateLimit = 120, logger = console } = {}
+) {
+    const app = express();
+    app.use(cors());
+    app.use(express.json({ limit: '1mb' }));
 
-    // 5. Store ONLY pointers in memory
-    searchCache.set(cacheKey, cachePayload);
+    const startedAt = Date.now();
 
-    // 6. Hydrate and serve
-    res.json({
-        ...cachePayload,
-        results: hydrateResults(paginatedPointers)
+    const searchLimiter = rateLimit({
+        windowMs: 60 * 1000,
+        limit: searchRateLimit,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { error: 'Too many requests. Please try again later.' }
     });
-});
 
-app.listen(3000, () => console.log('Search API Gateway running on port 3000'));
+    const apiLimiter = rateLimit({
+        windowMs: 60 * 1000,
+        limit: apiRateLimit,
+        standardHeaders: true,
+        legacyHeaders: false,
+        message: { error: 'Too many requests. Please try again later.' }
+    });
+
+    // Search endpoint: caches full ranked ID+score pointers keyed by sorted tokens.
+    app.get('/api/search', searchLimiter, async (req, res) => {
+        const started = performance.now();
+        const page = parsePositiveInt(req.query.page, DEFAULT_PAGE, MAX_PAGE);
+        const limit = parsePositiveInt(req.query.limit, DEFAULT_LIMIT, MAX_LIMIT);
+        const rawQuery = req.query.q;
+        const bypass = req.query.bypass === '1' || req.query.bypass === 'true';
+
+        const emptyResponse = (cacheStatus = 'MISS', cacheKey = '') =>
+            res.json({
+                totalResults: 0,
+                page,
+                totalPages: 0,
+                limit,
+                results: [],
+                meta: {
+                    cache: cacheStatus,
+                    cacheKey,
+                    tokens: [],
+                    latencyMs: roundMs(performance.now() - started),
+                    bypassed: bypass
+                }
+            });
+
+        if (rawQuery === undefined || rawQuery === '') {
+            return emptyResponse();
+        }
+        if (typeof rawQuery !== 'string') {
+            return res.status(400).json({ error: "Query parameter 'q' must be a single string." });
+        }
+        if (rawQuery.length > MAX_QUERY_LENGTH) {
+            return res
+                .status(400)
+                .json({ error: `Query is too long (max ${MAX_QUERY_LENGTH} characters).` });
+        }
+
+        const tokens = normalizeQuery(rawQuery);
+        if (tokens.length === 0) {
+            return emptyResponse();
+        }
+
+        const cacheKey = `search:${tokens.join(' ')}`;
+        let ranked;
+        let status;
+
+        if (bypass) {
+            ranked = search(rawQuery);
+            await cache.set(cacheKey, ranked);
+            status = 'bypass';
+        } else {
+            const result = await cache.getOrCompute(cacheKey, () => search(rawQuery));
+            ranked = result.value;
+            status = result.status;
+        }
+
+        const startIndex = (page - 1) * limit;
+        const pagePointers = ranked.slice(startIndex, startIndex + limit);
+        const results = hydratePointers(pagePointers);
+        const latencyMs = roundMs(performance.now() - started);
+
+        logger.log(`Cache ${status.toUpperCase()}: ${JSON.stringify(cacheKey)} (${latencyMs}ms)`);
+
+        res.set('X-Cache', status.toUpperCase());
+        return res.json({
+            totalResults: ranked.length,
+            page,
+            totalPages: Math.ceil(ranked.length / limit),
+            limit,
+            results,
+            meta: {
+                cache: status.toUpperCase(),
+                cacheKey,
+                tokens,
+                latencyMs,
+                bypassed: bypass
+            }
+        });
+    });
+
+    // Health check
+    app.get('/api/health', async (_req, res) => {
+        const cacheStats = await cache.stats();
+        res.json({
+            ok: true,
+            uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+            documents: documentStore.size,
+            cache: {
+                size: cacheStats.size,
+                capacity: cacheStats.capacity
+            }
+        });
+    });
+
+    // Overall engine + cache metrics
+    app.get('/api/stats', apiLimiter, async (_req, res) => {
+        res.json({
+            uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
+            documents: documentStore.size,
+            index: getIndexStats(),
+            cache: await cache.stats()
+        });
+    });
+
+    // Cache inspector & controls
+    app.get('/api/cache', apiLimiter, async (_req, res) => {
+        const [stats, entries] = await Promise.all([cache.stats(), cache.entries()]);
+        res.json({ stats, entries });
+    });
+
+    app.post('/api/cache', apiLimiter, async (req, res) => {
+        const { key, value, ttlMs } = req.body ?? {};
+        if (typeof key !== 'string' || !key.trim()) {
+            return res.status(400).json({ error: 'key must be a non-empty string' });
+        }
+        if (value === undefined) {
+            return res.status(400).json({ error: 'value is required' });
+        }
+
+        let serialized;
+        try {
+            serialized = JSON.stringify(value);
+        } catch {
+            return res.status(400).json({ error: 'value must be JSON-serializable' });
+        }
+        if (serialized === undefined) {
+            return res.status(400).json({ error: 'value must be JSON-serializable' });
+        }
+
+        const sizeBytes = Buffer.byteLength(serialized, 'utf8');
+        if (sizeBytes > MAX_CACHE_VALUE_BYTES) {
+            return res
+                .status(413)
+                .json({ error: `Entry exceeds 64 KB limit (${sizeBytes} bytes)` });
+        }
+
+        let parsedTtl;
+        if (ttlMs !== undefined) {
+            if (ttlMs !== null && (typeof ttlMs !== 'number' || !Number.isFinite(ttlMs) || ttlMs <= 0)) {
+                return res.status(400).json({ error: 'ttlMs must be null or a positive number' });
+            }
+            parsedTtl = ttlMs;
+        }
+
+        const cleanKey = key.trim();
+        const { evicted, expiredKeys } = await cache.set(cleanKey, value, parsedTtl);
+        return res.status(201).json({
+            ok: true,
+            key: cleanKey,
+            sizeBytes,
+            evicted,
+            expiredKeys,
+            stats: await cache.stats()
+        });
+    });
+
+    app.patch('/api/cache', apiLimiter, async (req, res) => {
+        const { capacity, defaultTtlMs, purgeExpired, resetStats } = req.body ?? {};
+        let resized = { evicted: [], expiredKeys: [] };
+
+        if (capacity !== undefined) {
+            if (!Number.isInteger(capacity) || capacity < 1 || capacity > 100000) {
+                return res
+                    .status(400)
+                    .json({ error: 'capacity must be an integer between 1 and 100000' });
+            }
+            resized = await cache.resize(capacity);
+        }
+
+        if (defaultTtlMs !== undefined) {
+            if (
+                defaultTtlMs !== null &&
+                (typeof defaultTtlMs !== 'number' || !Number.isFinite(defaultTtlMs) || defaultTtlMs <= 0)
+            ) {
+                return res
+                    .status(400)
+                    .json({ error: 'defaultTtlMs must be null or a positive number' });
+            }
+            await cache.setDefaultTtl(defaultTtlMs);
+        }
+
+        if (resetStats === true) {
+            await cache.resetStats();
+        }
+
+        const purged = purgeExpired === true ? await cache.purgeExpired() : 0;
+
+        return res.json({
+            ok: true,
+            purged,
+            evicted: resized.evicted,
+            expiredKeys: resized.expiredKeys,
+            stats: await cache.stats()
+        });
+    });
+
+    app.delete('/api/cache', apiLimiter, async (req, res) => {
+        const key = req.query.key;
+        if (typeof key === 'string' && key.length > 0) {
+            const deleted = await cache.delete(key);
+            return res.json({ ok: true, deleted, key, stats: await cache.stats() });
+        }
+        const flushed = await cache.clear();
+        return res.json({ ok: true, flushed, stats: await cache.stats() });
+    });
+
+    // Document corpus & inverted index management (write-through cache invalidation)
+    app.get('/api/documents', apiLimiter, (req, res) => {
+        const term = typeof req.query.term === 'string' ? req.query.term.trim() : '';
+        const documents = Array.from(documentStore.values()).sort((a, b) =>
+            a.id < b.id ? 1 : a.id > b.id ? -1 : 0
+        );
+        return res.json({
+            stats: getIndexStats(),
+            documents,
+            termDetail: term ? getTermInfo(term) : null
+        });
+    });
+
+    app.post('/api/documents', apiLimiter, async (req, res) => {
+        const { title, text } = req.body ?? {};
+        const cleanTitle = typeof title === 'string' ? title.trim() : '';
+        const cleanText = typeof text === 'string' ? text.trim() : '';
+
+        if (cleanTitle.length < 1 || cleanTitle.length > 200) {
+            return res.status(400).json({ error: 'title must be 1-200 characters' });
+        }
+        if (cleanText.length < 1 || cleanText.length > 5000) {
+            return res.status(400).json({ error: 'text must be 1-5000 characters' });
+        }
+
+        const doc = { id: nextDocumentId(), title: cleanTitle, text: cleanText };
+        indexDocument(doc);
+        const invalidatedEntries = await cache.clear();
+
+        return res.status(201).json({
+            document: doc,
+            stats: getIndexStats(),
+            invalidatedEntries
+        });
+    });
+
+    app.delete('/api/documents/:id', apiLimiter, async (req, res) => {
+        const rawId = req.params.id;
+        const parsedId = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
+        const targetId = documentStore.has(parsedId) ? parsedId : rawId;
+
+        if (!removeDocument(targetId)) {
+            return res.status(404).json({ error: `Document ${rawId} not found` });
+        }
+
+        const invalidatedEntries = await cache.clear();
+        return res.json({
+            ok: true,
+            removedId: targetId,
+            stats: getIndexStats(),
+            invalidatedEntries
+        });
+    });
+
+    // API 404 fallback
+    app.use('/api', (_req, res) => {
+        res.status(404).json({ error: 'API endpoint not found' });
+    });
+
+    // Handle invalid JSON bodies from express.json() cleanly + generic 500 handler
+    app.use((err, _req, res, next) => {
+        if (err && err.type === 'entity.parse.failed') {
+            return res.status(400).json({ error: 'Invalid JSON request body' });
+        }
+        logger.error('Unhandled error:', err);
+        if (res.headersSent) return next(err);
+        return res.status(500).json({ error: 'Internal server error' });
+    });
+
+    return app;
+}
+
+// ---------- Startup ----------
+
+function readIntEnv(name, fallback, { min, max }) {
+    const raw = process.env[name];
+    if (raw === undefined || raw === '') return fallback;
+    const n = Number(raw);
+    if (!Number.isInteger(n) || n < min || n > max) {
+        throw new Error(`${name} must be an integer between ${min} and ${max}, got "${raw}"`);
+    }
+    return n;
+}
+
+function start() {
+    let port;
+    let cache;
+    let corpusPath;
+    let corpus;
+
+    try {
+        port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
+        const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 });
+        const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 });
+        corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
+
+        corpus = loadCorpus(corpusPath);
+        corpus.forEach((doc) => indexDocument(doc));
+        cache = new AsyncCache(new LRUCache(capacity, { ttlMs }));
+    } catch (error) {
+        console.error('Startup failed:', error.message);
+        process.exit(1);
+    }
+
+    console.log('Database size:', documentStore.size);
+    console.log(`Successfully indexed ${corpus.length} documents from ${corpusPath}.`);
+
+    const app = buildApp(cache);
+    const server = app.listen(port, () =>
+        console.log(`Search API Gateway running on port ${port}`)
+    );
+    server.on('error', (error) => {
+        console.error(`Could not listen on port ${port}:`, error.message);
+        process.exit(1);
+    });
+    return server;
+}
+
+if (require.main === module) {
+    start();
+}
+
+module.exports = { buildApp, loadCorpus, start };
