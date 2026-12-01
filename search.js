@@ -10,7 +10,7 @@ const TITLE_BOOST = 1.5;
  * ("react hooks" vs "hooks react") produce identical scores and cache keys.
  */
 function normalizeQuery(query) {
-    return processText(query).sort();
+    return Array.from(new Set(processText(query))).sort();
 }
 
 function search(query) {

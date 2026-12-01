@@ -37,6 +37,12 @@ function assertValidTtl(ttlMs) {
     }
 }
 
+function assertValidMaxBytes(maxBytes) {
+    if (!Number.isInteger(maxBytes) || maxBytes < 1) {
+        throw new RangeError(`LRUCache maxBytes must be a positive integer, got ${maxBytes}`);
+    }
+}
+
 function measureBytes(value) {
     if (typeof value === 'string') {
         return Buffer.byteLength(value, 'utf8');
@@ -52,14 +58,16 @@ function measureBytes(value) {
 class LRUCache {
     /**
      * @param {number} capacity
-     * @param {{ ttlMs?: number | null, now?: () => number }} [options]
+     * @param {{ ttlMs?: number | null, maxBytes?: number | null, now?: () => number }} [options]
      */
-    constructor(capacity, { ttlMs = null, now = Date.now } = {}) {
+    constructor(capacity, { ttlMs = null, maxBytes = null, now = Date.now } = {}) {
         assertValidCapacity(capacity);
         if (ttlMs !== null) assertValidTtl(ttlMs);
+        if (maxBytes !== null) assertValidMaxBytes(maxBytes);
 
         this.capacity = capacity;
         this.defaultTtlMs = ttlMs;
+        this.maxBytes = maxBytes;
         this._now = now;
 
         this._map = new Map();
@@ -166,20 +174,40 @@ class LRUCache {
 
         const existing = this._map.get(key);
         if (existing !== undefined) {
-            this._bytesUsed = Math.max(0, this._bytesUsed - existing.sizeBytes);
+            this._removeNode(existing);
+        }
+
+        if (this.maxBytes !== null && sizeBytes > this.maxBytes) {
+            this._sets += 1;
+            return { evicted, expiredKeys };
+        }
+
+        if (existing !== undefined) {
+            while (
+                this.maxBytes !== null &&
+                this._bytesUsed + sizeBytes > this.maxBytes
+            ) {
+                const removed = this._evictTail(now);
+                if (!removed) break;
+                if (removed.expired) expiredKeys.push(removed.key);
+                else evicted.push(removed.key);
+            }
             existing.value = value;
             existing.ttlMs = ttl;
             existing.expiresAt = expiresAt;
             existing.lastAccessedAt = now;
             existing.sizeBytes = sizeBytes;
             this._bytesUsed += sizeBytes;
-            this._unlink(existing);
             this._pushFront(existing);
+            this._map.set(key, existing);
             this._sets += 1;
             return { evicted, expiredKeys };
         }
 
-        while (this._map.size >= this.capacity) {
+        while (
+            this._map.size >= this.capacity ||
+            (this.maxBytes !== null && this._bytesUsed + sizeBytes > this.maxBytes)
+        ) {
             const removed = this._evictTail(now);
             if (!removed) break;
             if (removed.expired) expiredKeys.push(removed.key);
@@ -218,6 +246,23 @@ class LRUCache {
         const expiredKeys = [];
 
         while (this._map.size > this.capacity) {
+            const removed = this._evictTail(now);
+            if (!removed) break;
+            if (removed.expired) expiredKeys.push(removed.key);
+            else evicted.push(removed.key);
+        }
+        return { evicted, expiredKeys };
+    }
+
+    setMaxBytes(maxBytes) {
+        if (maxBytes !== null) assertValidMaxBytes(maxBytes);
+        this.maxBytes = maxBytes;
+        if (maxBytes === null) return { evicted: [], expiredKeys: [] };
+
+        const now = this._now();
+        const evicted = [];
+        const expiredKeys = [];
+        while (this._bytesUsed > this.maxBytes) {
             const removed = this._evictTail(now);
             if (!removed) break;
             if (removed.expired) expiredKeys.push(removed.key);
@@ -301,6 +346,7 @@ class LRUCache {
             expirations: this._expirations,
             hitRate: lookups === 0 ? 0 : Number((this._hits / lookups).toFixed(4)),
             bytesUsed: this._bytesUsed,
+            maxBytes: this.maxBytes,
             defaultTtlMs: this.defaultTtlMs
         };
     }

@@ -409,11 +409,12 @@ function start() {
         port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
         const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 });
         const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 });
+        const maxBytes = readIntEnv('CACHE_MAX_BYTES', 64 * 1024, { min: 1, max: 2147483647 });
         corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
 
         corpus = loadCorpus(corpusPath);
         corpus.forEach((doc) => indexDocument(doc));
-        cache = new AsyncCache(new LRUCache(capacity, { ttlMs }));
+        cache = new AsyncCache(new LRUCache(capacity, { ttlMs, maxBytes }));
     } catch (error) {
         console.error('Startup failed:', error.message);
         process.exit(1);

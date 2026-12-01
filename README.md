@@ -1,31 +1,39 @@
-# Distributed_Cache_System
-starting date 25-08-2026
+# Distributed Cache System
 
-A highly scalable, in-memory distributed cache system. Built from scratch using Node.js and React, this project demonstrates core cloud computing architecture, advanced memory management, and distributed routing logic.
+An in-memory cache and full-text search project built with Node.js and Express.
 
-## Overview
+## What exists today
 
-This system acts as a high-performance middleware layer. It intercepts incoming search queries, checks a distributed in-memory cache for previous results to guarantee sub-millisecond response times, and falls back to a custom full-text search algorithm utilizing an inverted index when cache misses occur.
+- A full-text search engine with text tokenization, stop-word removal, an inverted index, and smoothed TF-IDF scoring.
+- A custom LRU cache implemented with a hash map and doubly linked list.
+- Cache entry TTLs, hit/miss statistics, byte accounting, entry-count capacity, and byte-size capacity.
+- Single-flight request coalescing for cache misses.
+- A cache-aside `/api/search` endpoint. Query tokens are normalized and de-duplicated, and equivalent queries reuse cache entries.
+- Cache management and document endpoints for inspection, manual writes, resizing, flushing, adding documents, and deleting documents.
+- Write-through invalidation: cache entries are cleared after corpus document changes.
+- A React control-plane frontend in `frontend/`.
+- Pagination, query validation, rate limiting, CORS, and cache status headers.
 
-### Key Architectural Features:
-* **Full-Text Search Engine:** Implements text tokenization, normalization, and an inverted index for $O(1)$ document lookups.
-* **LRU Cache Engine:** Custom-built Doubly Linked List + Hash Map architecture to manage server memory effectively by evicting the least recently used data.
-* **Consistent Hashing Router:** (In Progress) Uses SHA-256 algorithms to distribute cache data evenly across multiple server nodes without data loss during server failures.
-* **React Control Plane:** A live UI dashboard to visualize cache hits, misses, and cluster node health.
+## Planned
 
-## Tech Stack
-* **Backend:** Node.js, Express.js
-* **Networking:** Raw TCP/IP Sockets, HTTP/REST API
-* **Frontend:** React, Tailwind CSS
-* **Core Data Structures:** Hash Maps, Sets, Doubly Linked Lists
+- Multiple distributed cache nodes.
+- Consistent-hash routing across cache nodes.
+- Cross-node replication and failover.
+- Raw TCP/IP communication between nodes.
+- Durable/shared cluster state and centralized health coordination.
+- Production deployment configuration and distributed cache observability.
 
+## Tech stack
 
+- Backend: Node.js and Express
+- Frontend: React and Vite
+- Data structures: hash maps, sets, and doubly linked lists
 
-## System Data Flow
+## Running
 
-1. **Client Request:** React frontend sends a search query to the API Gateway.
-2. **Cache Check:** Gateway hashes the query and routes it to the correct cache node.
-    * **Cache Hit:** Node instantly returns the stored JSON payload.
-    * **Cache Miss:** Gateway forwards the query to the Core Search Engine.
-3. **Search Execution:** The engine tokenizes the query, queries the pre-built Inverted Index, and scores the relevant documents.
-4. **Cache Write & Return:** The gateway writes the new result into the cache node (triggering LRU eviction if memory is full) and returns the data to the client.
+```bash
+npm start
+npm test
+```
+
+The server reads `PORT`, `CACHE_CAPACITY`, `CACHE_TTL_MS`, `CACHE_MAX_BYTES`, and `CORPUS_PATH` environment variables.

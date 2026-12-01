@@ -141,6 +141,23 @@ test('LRUCache maintains DLL symmetry, O(1) eviction, peek, TTL, and resize', ()
     assertDllConsistent(resized);
 });
 
+test('normalized search tokens are deduplicated and byte cap rejects or evicts entries', () => {
+    assert.deepEqual(normalizeQuery('React React Node.js node.js'), ['node.js', 'react']);
+
+    const lru = new LRUCache(10, { maxBytes: 20 });
+    lru.set('small', '1234');
+    assert.equal(lru.stats().bytesUsed, 4);
+
+    lru.set('large', '123456789012345678901');
+    assert.equal(lru.get('large'), undefined);
+    assert.equal(lru.stats().bytesUsed, 4);
+
+    lru.set('a', '12345678');
+    lru.set('b', '12345678');
+    assert.ok(lru.stats().bytesUsed <= 20);
+    assertDllConsistent(lru);
+});
+
 test('AsyncCache isolates copies and coalesces concurrent misses (no stampede)', async () => {
     const cache = new AsyncCache(new LRUCache(10));
     let calls = 0;
