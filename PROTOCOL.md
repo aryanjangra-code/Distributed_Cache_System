@@ -1,0 +1,321 @@
+# Cache Node TCP Wire Protocol (`PROTOCOL.md`)
+
+> **Status:** Draft for owner review (Roadmap Step 1 — derived from Section 7 of the Handoff Specification). Items marked **PROPOSED** were flagged in the specification as defaults awaiting your approval before Step 2 implementation.
+
+---
+
+## 1. Overview & Design Principles
+
+- **Transport:** Raw TCP (`node:net`), UTF-8 text stream.
+- **Shared-Nothing Cache Nodes:** A cache node is a dumb, isolated key-value store backed by `LRUCache` (`lru.js`). It stores **opaque UTF-8 string values** under string keys—it never parses JSON payloads, never accesses MongoDB or the search index, and never communicates with other cache nodes.
+- **Gateway / Client Responsibility:** The gateway (`server.js` + `RemoteCache`) handles query normalization, JSON serialization/deserialization, consistent-hash routing, single-flight coalescing, and health checking.
+
+---
+
+## 2. Framing & Connection Lifecycle
+
+- **NDJSON Framing:** Every message (request or response) is a single compact JSON object terminated by a newline character (`\n`, `0x0A`).
+  - Values are strings inside a JSON object, so `JSON.stringify` automatically escapes any `\n` or `\r` inside cached payloads.
+  - Parsers strip an optional trailing `\r` (`\r\n`) before parsing to tolerate manual `nc`/`telnet` testing, while compliant clients and servers always emit `\n`.
+- **Maximum Line Length (PROPOSED):** `131072` bytes (`128 KB`) per line, including the terminating `\n`.
+  - Why `128 KB`? The maximum cached value is `64 KB` (`65536` bytes); `128 KB` leaves generous room for JSON string escaping and envelope fields (`id`, `cmd`, `key`, `ttlMs`) while protecting node memory from unbounded line buffers.
+  - **Violation behavior:** If an incoming chunk stream exceeds `131072` bytes without a `\n` (or a line exceeds `131072` bytes), the node immediately closes/destroys the TCP socket (`socket.destroy()`).
+- **Request Multiplexing (`id`):**
+  - Every request must include `"id"`: a non-negative safe integer (`Number.isSafeInteger(id) && id >= 0`).
+  - Every response echoes the request's `"id"`. This allows a single pooled TCP connection per node to carry multiple concurrent in-flight requests and match responses out of order.
+  - If a request cannot be parsed as JSON or lacks a valid `"id"`, the node responds with `"id": null` and error code `BAD_REQUEST`.
+- **Connection Behavior:** Persistent connections are expected (one pooled client per node in the router). On `SIGTERM`/`SIGINT`, the node stops accepting new connections, lets in-flight responses flush, and closes open sockets cleanly.
+
+---
+
+## 3. Limits & Validation Rules
+
+| Limit / Parameter | Value | Notes |
+| --- | --- | --- |
+| `MAX_LINE_BYTES` (**PROPOSED**) | `131072` (128 KB) | Connection closed if exceeded |
+| `MAX_KEY_BYTES` (**PROPOSED**) | `1024` bytes | Key must be a non-empty string (`1..1024` UTF-8 bytes) |
+| `MAX_VALUE_BYTES` | `65536` (64 KB) | Matches `MAX_CACHE_VALUE_BYTES` in `server.js`; `value` must be a `string` |
+| `MAX_TTL_MS` (**PROPOSED**) | `2147483647` (~24.8 days) | Matches `server.js` bounds; `ttlMs` must be positive finite integer/number or `null` |
+| `MAX_ENTRIES_LIMIT` (**PROPOSED**) | `1000` | Upper bound for `ENTRIES` `limit` parameter |
+| `MAX_CAPACITY` (**PROPOSED**) | `100000` | Upper bound for `RESIZE` `capacity` |
+
+---
+
+## 4. Node Environment Variables (PROPOSED)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `NODE_ID` | `"node-1"` | Unique node identifier returned in `PING` and `STATS` |
+| `NODE_HOST` | `"127.0.0.1"` | Bind address (`0.0.0.0` inside Docker) |
+| `NODE_PORT` | `7001` | TCP listen port |
+| `NODE_SECRET` | `""` (empty = auth disabled) | Shared secret required by `AUTH` when non-empty |
+| `CACHE_CAPACITY` | `50` | Maximum number of cached entries |
+| `CACHE_MAX_BYTES` | `16777216` (16 MB) | Maximum total cached value bytes (`maxBytes` in `LRUCache`) |
+| `CACHE_TTL_MS` | `null` (no default expiry) | Default TTL in milliseconds for `SET` when `ttlMs` is omitted |
+| `SWEEP_INTERVAL_MS` | `10000` (10s) | Interval for background `purgeExpired()` timer |
+
+> **Note:** In Docker / free-tier containers (512 MB RAM), size `CACHE_MAX_BYTES` well below container RAM so V8 heap + Node runtime stay safe.
+
+---
+
+## 5. Commands
+
+### 5.1 `AUTH` (PROPOSED)
+Authenticate a newly opened connection when `NODE_SECRET` is configured. Must be the **first** command sent on the socket when authentication is enabled.
+
+- **Request:**
+  ```json
+  {"id":1,"cmd":"AUTH","secret":"my-shared-secret"}
+  ```
+- **Success Response:**
+  ```json
+  {"id":1,"ok":true}
+  ```
+- **Behavior & Errors:**
+  - If `NODE_SECRET` is set and any command other than `AUTH` arrives first -> `UNAUTHORIZED`.
+  - If `secret` is missing, not a string, or does not match `NODE_SECRET` (compared in constant time via `crypto.timingSafeEqual`) -> `UNAUTHORIZED`.
+  - If `NODE_SECRET` is unset/empty, `AUTH` still succeeds (`{"id":1,"ok":true}`) so clients do not break across environments.
+
+---
+
+### 5.2 `PING`
+Health check and identity verification.
+
+- **Request:**
+  ```json
+  {"id":2,"cmd":"PING"}
+  ```
+- **Success Response:**
+  ```json
+  {"id":2,"ok":true,"nodeId":"a"}
+  ```
+
+---
+
+### 5.3 `GET`
+Fetch a cached string value by key. Refreshes LRU recency (`hits` + `lastAccessedAt`) on hit; evicts lazily if expired.
+
+- **Request:**
+  ```json
+  {"id":3,"cmd":"GET","key":"search:v3:hooks react"}
+  ```
+- **Hit Response:**
+  ```json
+  {"id":3,"ok":true,"hit":true,"value":"[{\"id\":12,\"score\":0.4821,\"matchedTerms\":[\"hooks\",\"react\"]}]"}
+  ```
+- **Miss (or Expired) Response:**
+  ```json
+  {"id":3,"ok":true,"hit":false}
+  ```
+- **Errors:** `BAD_REQUEST` if `key` is missing, non-string, empty, or exceeds `MAX_KEY_BYTES`.
+
+---
+
+### 5.4 `SET`
+Store or overwrite an opaque string value under `key`, optionally overriding the node's default TTL. Evicts LRU entries until both `capacity` and `maxBytes` hold.
+
+- **Request:**
+  ```json
+  {"id":4,"cmd":"SET","key":"search:v3:hooks react","value":"[{\"id\":12,\"score\":0.4821}]","ttlMs":60000}
+  ```
+  - `value`: **required** UTF-8 `string` (`<= 65536` bytes and `<= CACHE_MAX_BYTES`).
+  - `ttlMs`: **optional**.
+    - Omitted (`undefined`): uses node's `CACHE_TTL_MS`.
+    - `null`: entry never expires (`expiresAt = null` in `LRUCache`).
+    - Number: positive finite number (`1 .. 2147483647`).
+- **Success Response:**
+  ```json
+  {"id":4,"ok":true}
+  ```
+- **Errors:**
+  - `BAD_REQUEST`: invalid `key`, or missing/non-string `value`.
+  - `VALUE_TOO_LARGE`: `Buffer.byteLength(value, 'utf8') > MAX_VALUE_BYTES` (65,536 bytes) or `> node.maxBytes`.
+  - `INVALID_TTL`: `ttlMs` is present and neither `null` nor a positive finite number within bounds.
+
+---
+
+### 5.5 `DEL`
+Remove a single key from the cache.
+
+- **Request:**
+  ```json
+  {"id":5,"cmd":"DEL","key":"search:v3:hooks react"}
+  ```
+- **Success Response:**
+  ```json
+  {"id":5,"ok":true,"deleted":true}
+  ```
+- **Errors:** `BAD_REQUEST` if `key` is invalid.
+
+---
+
+### 5.6 `HAS`
+Check whether a live (non-expired) key exists **without** changing LRU recency or hit/miss counters.
+
+- **Request:**
+  ```json
+  {"id":6,"cmd":"HAS","key":"search:v3:hooks react"}
+  ```
+- **Success Response:**
+  ```json
+  {"id":6,"ok":true,"has":true}
+  ```
+- **Errors:** `BAD_REQUEST` if `key` is invalid.
+
+---
+
+### 5.7 `FLUSH`
+Remove all entries from this node's cache. Cumulative stats counters (`hits`, `misses`, `evictions`, `expirations`) are preserved.
+
+- **Request:**
+  ```json
+  {"id":7,"cmd":"FLUSH"}
+  ```
+- **Success Response:**
+  ```json
+  {"id":7,"ok":true,"removed":14}
+  ```
+
+---
+
+### 5.8 `STATS`
+Return node health/traffic metrics and `LRUCache.stats()` snapshot (running `purgeExpired()` first so `size` and `bytesUsed` reflect live entries).
+
+- **Request:**
+  ```json
+  {"id":8,"cmd":"STATS"}
+  ```
+- **Success Response:**
+  ```json
+  {
+    "id": 8,
+    "ok": true,
+    "stats": {
+      "nodeId": "a",
+      "uptimeSeconds": 142,
+      "openConnections": 1,
+      "opsPerSec": 18.4,
+      "size": 24,
+      "capacity": 50,
+      "utilization": 48,
+      "hits": 190,
+      "misses": 35,
+      "lookups": 225,
+      "sets": 41,
+      "evictions": 2,
+      "expirations": 5,
+      "hitRate": 0.8444,
+      "bytesUsed": 18420,
+      "maxBytes": 16777216,
+      "defaultTtlMs": 300000
+    }
+  }
+  ```
+
+---
+
+### 5.9 `ENTRIES`
+Return live entries ordered from **MRU to LRU** for the admin/dashboard inspector.
+
+- **Request:**
+  ```json
+  {"id":9,"cmd":"ENTRIES","limit":20}
+  ```
+  - `limit`: **optional** positive integer (`1 .. 1000`). If omitted, returns all live entries (up to `1000`).
+- **Success Response:**
+  ```json
+  {
+    "id": 9,
+    "ok": true,
+    "entries": [
+      {
+        "key": "search:v3:hooks react",
+        "rank": 1,
+        "value": "[{\"id\":12,\"score\":0.4821}]",
+        "hits": 7,
+        "sizeBytes": 28,
+        "ttlMs": 60000,
+        "ttlRemainingMs": 42150,
+        "createdAt": "2026-12-02T05:30:00.000Z",
+        "lastAccessedAt": "2026-12-02T05:30:17.850Z",
+        "expiresAt": "2026-12-02T05:31:00.000Z"
+      }
+    ]
+  }
+  ```
+- **Errors:** `BAD_REQUEST` if `limit` is provided and is not an integer in `1..1000`.
+
+---
+
+### 5.10 `RESIZE`
+Update `capacity` and/or `maxBytes` at runtime, immediately evicting LRU entries until both limits hold.
+
+- **Request:**
+  ```json
+  {"id":10,"cmd":"RESIZE","capacity":100,"maxBytes":8388608}
+  ```
+  - At least one of `capacity` or `maxBytes` must be present.
+  - `capacity`: integer `1..100000`.
+  - `maxBytes`: `null` (disable byte cap) or positive integer `>= 1`.
+- **Success Response:**
+  ```json
+  {
+    "id": 10,
+    "ok": true,
+    "capacity": 100,
+    "maxBytes": 8388608,
+    "evicted": [],
+    "expiredKeys": []
+  }
+  ```
+- **Errors:** `BAD_REQUEST` if neither field is provided or either value fails validation.
+
+---
+
+## 6. Error Envelope & Error Codes (PROPOSED)
+
+Every failed command returns:
+
+```json
+{
+  "id": 11,
+  "ok": false,
+  "error": {
+    "code": "VALUE_TOO_LARGE",
+    "message": "value exceeds 65536 bytes"
+  }
+}
+```
+
+| Code | Trigger |
+| --- | --- |
+| `BAD_REQUEST` | Invalid JSON syntax, missing/invalid `id` or `cmd`, invalid `key`/`value`/`limit`/`capacity`/`maxBytes` |
+| `UNAUTHORIZED` | Missing `AUTH` before commands when `NODE_SECRET` is configured, or wrong `secret` |
+| `UNKNOWN_COMMAND` | `cmd` is not one of the 10 supported commands (case-sensitive uppercase) |
+| `VALUE_TOO_LARGE` | `value` exceeds `65536` UTF-8 bytes or exceeds the node's configured `maxBytes` |
+| `INVALID_TTL` | `ttlMs` is not `null` and not a positive finite number in `1..2147483647` |
+| `INTERNAL` | Unexpected server error (stack trace is logged locally, never sent over TCP) |
+
+---
+
+## 7. Multi-Command Session Example
+
+```text
+Client -> Node: {"id":1,"cmd":"AUTH","secret":"dev-secret"}\n
+Node -> Client: {"id":1,"ok":true}\n
+
+Client -> Node: {"id":2,"cmd":"PING"}\n
+Node -> Client: {"id":2,"ok":true,"nodeId":"a"}\n
+
+Client -> Node: {"id":3,"cmd":"SET","key":"search:v1:node.js","value":"[{\"id\":1,\"score\":0.91}]","ttlMs":60000}\n
+Node -> Client: {"id":3,"ok":true}\n
+
+Client -> Node: {"id":4,"cmd":"GET","key":"search:v1:node.js"}\n
+Node -> Client: {"id":4,"ok":true,"hit":true,"value":"[{\"id\":1,\"score\":0.91}]"}\n
+
+Client -> Node: {"id":5,"cmd":"GET","key":"search:v1:missing"}\n
+Node -> Client: {"id":5,"ok":true,"hit":false}\n
+
+Client -> Node: {"id":6,"cmd":"BADCMD"}\n
+Node -> Client: {"id":6,"ok":false,"error":{"code":"UNKNOWN_COMMAND","message":"Unknown command: BADCMD"}}\n
+```
