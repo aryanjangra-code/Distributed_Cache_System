@@ -11,16 +11,17 @@ An in-memory cache and full-text search project built with Node.js and Express.
 - A cache-aside `/api/search` endpoint. Query tokens are normalized and de-duplicated, and equivalent queries reuse cache entries.
 - Cache management and document endpoints for inspection, manual writes, resizing, flushing, adding documents, and deleting documents.
 - Write-through invalidation: cache entries are cleared after corpus document changes.
-- A React control-plane frontend in `frontend/`.
+- A React search frontend in `frontend/` with debounced search, pagination, latency, and cache hit/miss badges.
 - Pagination, query validation, rate limiting, CORS, and cache status headers.
+- Raw TCP wire protocol specification in `PROTOCOL.md`.
 
 ## Planned
 
-- Multiple distributed cache nodes.
+- Multiple distributed cache nodes over raw TCP/IP sockets.
 - Consistent-hash routing across cache nodes.
-- Cross-node replication and failover.
-- Raw TCP/IP communication between nodes.
-- Durable/shared cluster state and centralized health coordination.
+- Node health checking, failure handling, and optional cross-node replication.
+- Versioned cache keys and persistent corpus/version storage.
+- A live React control-plane dashboard showing the hash ring, per-node stats, and node failures.
 - Production deployment configuration and distributed cache observability.
 
 ## Tech stack

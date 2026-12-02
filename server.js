@@ -254,7 +254,13 @@ function buildApp(
         }
 
         const cleanKey = key.trim();
-        const { evicted, expiredKeys } = await cache.set(cleanKey, value, parsedTtl);
+        const result = await cache.set(cleanKey, value, parsedTtl);
+        if (result && result.stored === false) {
+            return res
+                .status(413)
+                .json({ error: `Entry exceeds cache maxBytes (${sizeBytes} bytes)` });
+        }
+        const { evicted, expiredKeys } = result;
         return res.status(201).json({
             ok: true,
             key: cleanKey,
@@ -409,7 +415,7 @@ function start() {
         port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
         const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 });
         const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 });
-        const maxBytes = readIntEnv('CACHE_MAX_BYTES', 64 * 1024, { min: 1, max: 2147483647 });
+        const maxBytes = readIntEnv('CACHE_MAX_BYTES', 16 * 1024 * 1024, { min: 1, max: 2147483647 });
         corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
 
         corpus = loadCorpus(corpusPath);

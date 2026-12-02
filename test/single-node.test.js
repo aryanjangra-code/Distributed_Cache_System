@@ -152,6 +152,12 @@ test('normalized search tokens are deduplicated and byte cap rejects or evicts e
     assert.equal(lru.get('large'), undefined);
     assert.equal(lru.stats().bytesUsed, 4);
 
+    // Oversized overwrite of an existing key must be rejected without deleting the old entry.
+    const overwrite = lru.set('small', '123456789012345678901');
+    assert.equal(overwrite.stored, false);
+    assert.equal(lru.get('small'), '1234');
+    assert.equal(lru.stats().bytesUsed, 4);
+
     lru.set('a', '12345678');
     lru.set('b', '12345678');
     assert.ok(lru.stats().bytesUsed <= 20);

@@ -173,16 +173,15 @@ class LRUCache {
         const expiredKeys = [];
 
         const existing = this._map.get(key);
-        if (existing !== undefined) {
-            this._removeNode(existing);
-        }
 
+        // Reject values that exceed the total byte budget before mutating/evicting existing state.
         if (this.maxBytes !== null && sizeBytes > this.maxBytes) {
             this._sets += 1;
-            return { evicted, expiredKeys };
+            return { stored: false, evicted, expiredKeys };
         }
 
         if (existing !== undefined) {
+            this._removeNode(existing);
             while (
                 this.maxBytes !== null &&
                 this._bytesUsed + sizeBytes > this.maxBytes
@@ -201,7 +200,7 @@ class LRUCache {
             this._pushFront(existing);
             this._map.set(key, existing);
             this._sets += 1;
-            return { evicted, expiredKeys };
+            return { stored: true, evicted, expiredKeys };
         }
 
         while (
@@ -219,7 +218,7 @@ class LRUCache {
         this._pushFront(node);
         this._bytesUsed += sizeBytes;
         this._sets += 1;
-        return { evicted, expiredKeys };
+        return { stored: true, evicted, expiredKeys };
     }
 
     delete(key) {
