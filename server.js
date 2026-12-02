@@ -2,12 +2,14 @@
 
 const fs = require('fs');
 const path = require('path');
+require('dotenv').config();
 const express = require('express');
 const cors = require('cors');
 const rateLimit = require('express-rate-limit');
 const {
     indexDocument,
     removeDocument,
+    clearIndex,
     nextDocumentId,
     getIndexStats,
     getTermInfo,
@@ -16,6 +18,7 @@ const {
 const { search, normalizeQuery } = require('./search');
 const LRUCache = require('./lru');
 const AsyncCache = require('./cache');
+const { createMongoDocumentStore } = require('./mongo-store');
 
 const MAX_QUERY_LENGTH = 200;
 const DEFAULT_PAGE = 1;
@@ -26,10 +29,7 @@ const MAX_CACHE_VALUE_BYTES = 64 * 1024;
 
 // ---------- Corpus loading ----------
 
-function loadCorpus(filePath) {
-    const raw = fs.readFileSync(filePath, 'utf8');
-    const corpus = JSON.parse(raw);
-
+function validateCorpus(corpus) {
     if (!Array.isArray(corpus)) {
         throw new Error('Corpus must be a JSON array of documents');
     }
@@ -52,6 +52,16 @@ function loadCorpus(filePath) {
     });
 
     return corpus;
+}
+
+function loadCorpus(filePath) {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    return validateCorpus(JSON.parse(raw));
+}
+
+async function loadStartupCorpus(filePath, documentRepository) {
+    if (!documentRepository) return loadCorpus(filePath);
+    return validateCorpus(await documentRepository.loadOrSeed(() => loadCorpus(filePath)));
 }
 
 // ---------- Helpers ----------
@@ -86,7 +96,12 @@ function hydratePointers(pointers) {
 
 function buildApp(
     cache,
-    { searchRateLimit = 60, apiRateLimit = 120, logger = console } = {}
+    {
+        searchRateLimit = 60,
+        apiRateLimit = 120,
+        logger = console,
+        documentRepository = null
+    } = {}
 ) {
     const app = express();
     app.use(cors());
@@ -196,6 +211,7 @@ function buildApp(
             ok: true,
             uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
             documents: documentStore.size,
+            storage: documentRepository ? 'mongodb' : 'local',
             cache: {
                 size: cacheStats.size,
                 capacity: cacheStats.capacity
@@ -208,6 +224,7 @@ function buildApp(
         res.json({
             uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
             documents: documentStore.size,
+            storage: documentRepository ? 'mongodb' : 'local',
             index: getIndexStats(),
             cache: await cache.stats()
         });
@@ -347,6 +364,9 @@ function buildApp(
         }
 
         const doc = { id: nextDocumentId(), title: cleanTitle, text: cleanText };
+        if (documentRepository) {
+            await documentRepository.insert(doc);
+        }
         indexDocument(doc);
         const invalidatedEntries = await cache.clear();
 
@@ -362,10 +382,14 @@ function buildApp(
         const parsedId = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
         const targetId = documentStore.has(parsedId) ? parsedId : rawId;
 
-        if (!removeDocument(targetId)) {
+        if (!documentStore.has(targetId)) {
             return res.status(404).json({ error: `Document ${rawId} not found` });
         }
 
+        if (documentRepository && !(await documentRepository.delete(targetId))) {
+            return res.status(404).json({ error: `Document ${rawId} not found` });
+        }
+        removeDocument(targetId);
         const invalidatedEntries = await cache.clear();
         return res.json({
             ok: true,
@@ -405,11 +429,12 @@ function readIntEnv(name, fallback, { min, max }) {
     return n;
 }
 
-function start() {
+async function start() {
     let port;
     let cache;
     let corpusPath;
     let corpus;
+    let documentRepository;
 
     try {
         port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
@@ -418,30 +443,56 @@ function start() {
         const maxBytes = readIntEnv('CACHE_MAX_BYTES', 16 * 1024 * 1024, { min: 1, max: 2147483647 });
         corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
 
-        corpus = loadCorpus(corpusPath);
+        if (process.env.MONGODB_URI) {
+            documentRepository = await createMongoDocumentStore({
+                uri: process.env.MONGODB_URI,
+                dbName: process.env.MONGODB_DB || 'distributed_cache'
+            });
+        }
+
+        corpus = await loadStartupCorpus(corpusPath, documentRepository);
+        clearIndex();
         corpus.forEach((doc) => indexDocument(doc));
         cache = new AsyncCache(new LRUCache(capacity, { ttlMs, maxBytes }));
     } catch (error) {
-        console.error('Startup failed:', error.message);
-        process.exit(1);
+        if (documentRepository) await documentRepository.close();
+        throw new Error(`Startup failed: ${error.message}`, { cause: error });
     }
 
     console.log('Database size:', documentStore.size);
-    console.log(`Successfully indexed ${corpus.length} documents from ${corpusPath}.`);
+    console.log(
+        `Successfully indexed ${corpus.length} documents from ` +
+        `${documentRepository ? 'MongoDB Atlas' : corpusPath}.`
+    );
 
-    const app = buildApp(cache);
+    const app = buildApp(cache, { documentRepository });
     const server = app.listen(port, () =>
         console.log(`Search API Gateway running on port ${port}`)
     );
     server.on('error', (error) => {
         console.error(`Could not listen on port ${port}:`, error.message);
-        process.exit(1);
+        if (documentRepository) {
+            documentRepository.close().catch((closeError) =>
+                console.error('Could not close MongoDB connection:', closeError.message)
+            );
+        }
+        process.exitCode = 1;
+    });
+    server.on('close', () => {
+        if (documentRepository) {
+            documentRepository.close().catch((error) =>
+                console.error('Could not close MongoDB connection:', error.message)
+            );
+        }
     });
     return server;
 }
 
 if (require.main === module) {
-    start();
+    start().catch((error) => {
+        console.error(error.message);
+        process.exitCode = 1;
+    });
 }
 
-module.exports = { buildApp, loadCorpus, start };
+module.exports = { buildApp, loadCorpus, loadStartupCorpus, start };

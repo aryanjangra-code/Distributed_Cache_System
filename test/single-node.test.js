@@ -16,7 +16,7 @@ const {
 const { search, normalizeQuery } = require('../search');
 const LRUCache = require('../lru');
 const AsyncCache = require('../cache');
-const { buildApp, loadCorpus } = require('../server');
+const { buildApp, loadCorpus, loadStartupCorpus } = require('../server');
 
 const CORPUS_PATH = path.join(__dirname, '..', 'corpus.json');
 const silentLogger = { log() {}, error() {} };
@@ -95,6 +95,34 @@ test('corpus indexing, smoothed TF-IDF, word-order invariance, and cleanup', () 
     assert.equal(removeDocument(9998), true);
     assert.equal(getTermInfo('UniqueTokenXYZ').documentFrequency, 0);
     assert.equal(documentStore.size, corpus.length);
+});
+
+test('startup corpus loader uses persisted documents when a repository is configured', async () => {
+    let seededCount = 0;
+    const repository = {
+        async loadOrSeed(loadSeedDocuments) {
+            const seedDocuments = loadSeedDocuments();
+            seededCount = seedDocuments.length;
+            return [{ id: 'atlas-doc', title: 'Atlas document', text: 'loaded from MongoDB' }];
+        }
+    };
+
+    const corpus = await loadStartupCorpus(CORPUS_PATH, repository);
+    assert.equal(seededCount, 100);
+    assert.deepEqual(corpus, [
+        { id: 'atlas-doc', title: 'Atlas document', text: 'loaded from MongoDB' }
+    ]);
+});
+
+test('startup does not require the local corpus when Atlas already has documents', async () => {
+    const repository = {
+        async loadOrSeed(loadSeedDocuments) {
+            return [{ id: 8, title: 'Atlas title', text: 'Atlas body' }];
+        }
+    };
+
+    const corpus = await loadStartupCorpus('/path/that/does/not/exist.json', repository);
+    assert.deepEqual(corpus, [{ id: 8, title: 'Atlas title', text: 'Atlas body' }]);
 });
 
 // ============================================================================
@@ -299,5 +327,60 @@ test('gateway /api/documents write-through invalidates cache on add and delete',
 
         const afterDel = await (await fetch(`${baseUrl}/api/search?q=quantum`)).json();
         assert.equal(afterDel.totalResults, 0);
+    });
+});
+
+test('gateway persists document writes before changing its in-memory index', async () => {
+    resetCorpus();
+    const persisted = new Map();
+    const repository = {
+        async insert(doc) {
+            persisted.set(doc.id, doc);
+        },
+        async delete(id) {
+            return persisted.delete(id);
+        }
+    };
+
+    await withServer({ documentRepository: repository }, async (baseUrl) => {
+        const createdResponse = await fetch(`${baseUrl}/api/documents`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Persisted title', text: 'Persisted body' })
+        });
+        assert.equal(createdResponse.status, 201);
+        const { document } = await createdResponse.json();
+        assert.deepEqual(persisted.get(document.id), document);
+        assert.equal(documentStore.has(document.id), true);
+
+        const deletedResponse = await fetch(`${baseUrl}/api/documents/${document.id}`, {
+            method: 'DELETE'
+        });
+        assert.equal(deletedResponse.status, 200);
+        assert.equal(persisted.has(document.id), false);
+        assert.equal(documentStore.has(document.id), false);
+    });
+});
+
+test('failed persistence leaves in-memory documents unchanged', async () => {
+    resetCorpus();
+    const repository = {
+        async insert() {
+            throw new Error('database unavailable');
+        },
+        async delete() {
+            return false;
+        }
+    };
+    const beforeCount = documentStore.size;
+
+    await withServer({ documentRepository: repository }, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/documents`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Do not index', text: 'Persistence failed' })
+        });
+        assert.equal(response.status, 500);
+        assert.equal(documentStore.size, beforeCount);
     });
 });
