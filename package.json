@@ -5,6 +5,7 @@
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
+    "start:node": "node cache-node.js",
     "test": "node --test"
   },
   "repository": {
