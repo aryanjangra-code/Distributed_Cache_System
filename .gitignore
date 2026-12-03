@@ -4,5 +4,3 @@ node_modules/
 .agents/
 skills-lock.json
 .npm-cache/
-scripts/
-run-demo.js
