@@ -13,17 +13,30 @@ An in-memory cache and full-text search project built with Node.js and Express.
 - Gateway fallback to the search index when a routed cache node misses or is unreachable.
 - Cache management and document endpoints for inspection, manual writes, resizing, flushing, adding documents, and deleting documents.
 - Write-through invalidation: cache entries are cleared after corpus document changes.
-- A React search frontend in `frontend/` with debounced search, pagination, latency, and cache hit/miss badges.
+- A React search and cluster console in `frontend/` with request routing traces, live node health, per-node cache stats, and query-owner reporting.
 - Pagination, query validation, rate limiting, CORS, and cache status headers.
 - Raw TCP wire protocol specification in `PROTOCOL.md`.
 - Optional MongoDB Atlas persistence for the document corpus. The gateway loads documents into its in-memory search index at startup; cache nodes remain opaque key-value stores.
 
-## Planned
+## Roadmap progress
 
-- Optional cross-node replication.
-- Versioned cache keys and durable index-version tracking.
-- A live React control-plane dashboard showing the hash ring, per-node stats, and node failures.
-- Production deployment configuration and distributed cache observability.
+### Complete: Steps 1–7
+
+Connect timeouts, consistent-hash distribution/removal tests, `RemoteCache` operations and stats, cluster-mode configuration and shutdown, a three-node gateway integration test, manual routing smoke testing, and automatic node health removal/recovery are implemented.
+
+### In progress: Step 11
+
+The dashboard reports live node membership and health, per-node stats, and the owner of the last search. Its circular view visualizes membership only; exact virtual-node positions are not exposed by the gateway API yet.
+
+### Remaining: Steps 8–10 and 12–13
+
+8. Cache only the top ~500 result pointers plus `totalResults`.
+9. Add versioned cache keys, persist the version in MongoDB, and replace global cache flushes on writes.
+10. Add Docker Compose for multiple cache nodes with memory limits.
+12. Add a seed script for 20–25k documents and a benchmark script.
+13. Harden and deploy: protect mutating endpoints, restrict CORS, then deploy to Netlify, Atlas, and Oracle.
+
+Optional cross-node replication is not implemented.
 
 ## Tech stack
 
@@ -34,12 +47,20 @@ An in-memory cache and full-text search project built with Node.js and Express.
 
 ## Running
 
+Install dependencies once:
+
 ```bash
-npm start
-npm test
+npm install
+npm --prefix frontend install
 ```
 
-The server reads `PORT`, `CACHE_MODE`, `CACHE_CAPACITY`, `CACHE_TTL_MS`, `CACHE_MAX_BYTES`, and `CORPUS_PATH` environment variables. Cluster mode additionally reads `NODES`, `NODE_SECRET`, `CACHE_NODE_TIMEOUT_MS`, `CACHE_CONNECT_TIMEOUT_MS`, `CACHE_HEALTH_INTERVAL_MS`, and `CACHE_VNODES`.
+- Local gateway only: `npm start`.
+- Three-node cluster and frontend together: `npm run demo`.
+- Test suite: `npm test`.
+
+`npm start` starts the gateway in local cache mode by default. `npm run demo` starts three cache nodes, a cluster-mode gateway, and the Vite frontend together; open the frontend URL printed in the terminal and press `Ctrl+C` to stop all processes. The demo uses ports `7001`–`7003` for nodes, `3000` for the gateway, and `5173` for the frontend. If any are occupied, override them with `DEMO_NODE_PORT_BASE`, `DEMO_API_PORT`, or `DEMO_FRONTEND_PORT`.
+
+The server reads `PORT`, `CACHE_MODE`, `CACHE_CAPACITY`, `CACHE_TTL_MS`, `CACHE_MAX_BYTES`, and `CORPUS_PATH` environment variables. Cluster mode additionally reads `NODES`, `NODE_SECRET`, `CACHE_NODE_TIMEOUT_MS`, `CACHE_CONNECT_TIMEOUT_MS`, `CACHE_HEALTH_INTERVAL_MS`, and `CACHE_VNODES`. MongoDB settings are `MONGODB_URI` and `MONGODB_DB`.
 
 ### Distributed cache mode
 
@@ -61,6 +82,8 @@ Set the same `NODE_SECRET` on each cache node. `NODES` is a comma-separated list
 The health loop removes nodes that fail PING from the active hash ring and restores them after a successful PING. During detection, an unavailable owner can still cause a cache miss; the gateway recomputes from its in-memory index. After the node is removed, affected keys route to their next live owner. If all nodes are offline, searches still recompute at the gateway without cache storage.
 
 #### Manual three-node smoke test
+
+For a one-command local setup, use `npm run demo`. To start components in separate terminals instead:
 
 Open three terminals and start one node in each:
 
