@@ -215,6 +215,19 @@ export default function App() {
     };
 
     const cacheStats = cacheView.stats || stats?.cache || {};
+    const clusterMode = stats?.cacheMode === 'cluster';
+    const nodes = stats
+        ? clusterMode
+            ? (Array.isArray(cacheStats.perNode) ? cacheStats.perNode : [])
+            : [{
+                nodeId: 'gateway-local',
+                online: true,
+                ...cacheStats
+            }]
+        : [];
+    const onlineNodes = nodes.filter((node) => node.online === true);
+    const routeNode = outcome.meta?.routeNode ?? null;
+    const ownerLabel = routeNode || (outcome.meta && stats && !clusterMode ? 'gateway-local' : null);
     const hitRate = cacheStats.lookups
         ? ((cacheStats.hits / cacheStats.lookups) * 100).toFixed(1)
         : '0.0';
@@ -245,7 +258,12 @@ export default function App() {
                             <span className="version-chip mono">index v{indexStats?.version ?? stats?.index?.version ?? 0}</span>
                         </div>
                         <div className="header-actions">
-                            <span className="node-chip"><span className="live-dot" />origin up</span>
+                            <span className="node-chip" role="status" aria-live="polite" aria-atomic="true">
+                                <span className={`health-dot ${stats && onlineNodes.length === nodes.length ? 'is-up' : 'is-down'}`} />
+                                {!stats ? 'Connecting' : clusterMode
+                                    ? `${onlineNodes.length}/${nodes.length} nodes up`
+                                    : 'Local cache up'}
+                            </span>
                             <button type="button" className="icon-button" onClick={() => setTheme(theme === 'dark' ? 'light' : 'dark')} aria-label="Toggle theme" title="Toggle theme">
                                 <Icon name={theme === 'dark' ? 'sun' : 'moon'} size={15} />
                             </button>
@@ -265,7 +283,12 @@ export default function App() {
                 {notice && <div className="notice" role="status">{notice}</div>}
                 <section className="kpi-grid" aria-label="Cluster summary">
                     <Kpi label="Cluster Hit Rate" right="live" value={`${hitRate}%`} detail={`${cacheStats.hits ?? 0} / ${cacheStats.lookups ?? 0}`} />
-                    <Kpi label="Active Nodes" right="local origin" value="1 / 1" detail="TCP cluster: planned" />
+                    <Kpi
+                        label="Active Nodes"
+                        right={stats ? (clusterMode ? 'cluster' : 'local cache') : 'connecting'}
+                        value={stats ? `${onlineNodes.length} / ${nodes.length}` : '—'}
+                        detail={stats ? `${nodes.length - onlineNodes.length} offline` : 'waiting for gateway'}
+                    />
                     <Kpi label="Cached Keys" right={formatBytes(cacheStats.bytesUsed)} value={String(cacheStats.size ?? 0)} detail={`${cacheStats.evictions ?? 0} evicted`} />
                     <Kpi label="Last Lookup" right={outcome.meta?.cacheKey ? 'keyed' : '—'} value={outcome.meta?.latencyMs != null ? `${outcome.meta.latencyMs} ms` : '—'} detail={currentStatus || 'awaiting query'} />
                 </section>
@@ -289,8 +312,8 @@ export default function App() {
                                     {outcome.meta ? (
                                         <>
                                             <TraceStep index="1" label="Normalize Key" value={outcome.meta.cacheKey} sub="deduped + sorted" />
-                                            <TraceStep index="2" label="Hash Owner" value="origin" sub="local cache mode" />
-                                            <TraceStep index="3" label="Ring Owner" value="single origin" sub="cluster not connected" />
+                                            <TraceStep index="2" label="Hash Owner" value={ownerLabel || 'unavailable'} sub={routeNode ? 'consistent hash ring' : 'in-process cache'} />
+                                            <TraceStep index="3" label="Ring Owner" value={ownerLabel || 'unavailable'} sub={routeNode ? 'selected for this query' : clusterMode ? 'no live cache node available' : 'local cache'} />
                                             <TraceStep index="4" label="Cache" value={outcome.meta.cache} sub={outcome.meta.cache === 'HIT' ? 'RAM return' : 'index fallback'} accent={outcome.meta.cache === 'HIT'} />
                                             <TraceStep index="5" label="Hydrate" value={`${outcome.totalResults} docs`} sub={`${outcome.meta.latencyMs} ms total`} />
                                         </>
@@ -327,30 +350,102 @@ export default function App() {
                 {activeTab === 'topology' && (
                     <div className="panel-enter topology-grid">
                         <section className="card ring-card">
-                            <div className="card-heading"><div><h2>Consistent Hash Ring</h2><p>Live ring view is available after distributed cache nodes are connected.</p></div><span className="mono muted">local origin</span></div>
+                            <div className="card-heading">
+                                <div>
+                                    <h2>{clusterMode ? 'Cluster Membership' : 'Local Cache'}</h2>
+                                    <p>{clusterMode ? 'Live node health reported by the gateway.' : 'The gateway is using its in-process cache.'}</p>
+                                </div>
+                                <span className="mono muted">{stats ? `${onlineNodes.length}/${nodes.length} up` : 'connecting'}</span>
+                            </div>
                             <div className="ring-layout">
-                                <svg viewBox="0 0 300 300" className="hash-ring" role="img" aria-label="Local origin cache ring visualization">
+                                <svg
+                                    viewBox="0 0 300 300"
+                                    className="hash-ring"
+                                    role="img"
+                                    aria-label={`${clusterMode ? 'Cluster' : 'Local cache'} membership: ${onlineNodes.length} of ${nodes.length} nodes up${ownerLabel ? `; last query owner ${ownerLabel}` : ''}`}
+                                >
                                     <circle cx="150" cy="150" r="104" fill="none" stroke="var(--border)" strokeWidth="1" strokeDasharray="2 4" />
                                     <path d="M150 46 A104 104 0 1 1 149.9 46" fill="none" stroke="var(--primary)" strokeWidth="7" strokeLinecap="round" opacity=".9" />
-                                    {cacheView.entries.slice(0, 18).map((entry, index) => {
-                                        const angle = (entry.key.split('').reduce((hash, char) => ((hash * 31) + char.charCodeAt(0)) >>> 0, 2166136261) / 4294967296) * Math.PI * 2 - Math.PI / 2;
-                                        return <circle key={entry.key} cx={150 + Math.cos(angle) * 120} cy={150 + Math.sin(angle) * 120} r="4" fill={index % 2 ? 'var(--chart-2)' : 'var(--primary)'} stroke="var(--card)" strokeWidth="1.5" />;
+                                    {nodes.map((node, index) => {
+                                        const angle = (index / Math.max(nodes.length, 1)) * Math.PI * 2 - Math.PI / 2;
+                                        const color = ['var(--primary)', 'var(--chart-2)', 'var(--chart-3)'][index % 3];
+                                        const isOwner = node.nodeId === ownerLabel;
+                                        return (
+                                            <g key={node.nodeId}>
+                                                <title>{`${node.nodeId}: ${node.online ? 'up' : 'down'}${isOwner ? ', last query owner' : ''}`}</title>
+                                                <circle
+                                                    cx={150 + Math.cos(angle) * 120}
+                                                    cy={150 + Math.sin(angle) * 120}
+                                                    r={isOwner ? 8 : 6}
+                                                    fill={node.online ? color : 'var(--placeholder)'}
+                                                    stroke={isOwner ? 'var(--foreground)' : 'var(--card)'}
+                                                    strokeWidth={isOwner ? 3 : 2}
+                                                />
+                                            </g>
+                                        );
                                     })}
                                     <circle cx="150" cy="150" r="60" fill="var(--content)" stroke="var(--border)" />
-                                    <text x="150" y="142" textAnchor="middle" fill="var(--muted-foreground)" fontSize="12" className="mono">1 / 1 UP</text>
-                                    <text x="150" y="162" textAnchor="middle" fill="var(--foreground)" fontSize="14" fontWeight="600" className="mono">local origin</text>
+                                    <text x="150" y="142" textAnchor="middle" fill="var(--muted-foreground)" fontSize="12" className="mono">{onlineNodes.length} / {nodes.length} UP</text>
+                                    <text x="150" y="162" textAnchor="middle" fill="var(--foreground)" fontSize="13" fontWeight="600" className="mono">{clusterMode ? 'cache nodes' : 'local cache'}</text>
                                 </svg>
                                 <div className="ring-details">
-                                    <h3>Deployment Status</h3>
-                                    <p>The gateway is currently using the in-process LRU cache. Node discovery and ring failover become active in Steps 4–5.</p>
-                                    <div className="distribution-row"><span>origin</span><span>{cacheStats.size ?? 0} keys</span></div>
-                                    <div className="distribution-track"><div style={{ width: '100%' }} /></div>
+                                    <h3>Last Query Owner</h3>
+                                    <div className="owner-callout">
+                                        <span className="mono">{outcome.meta ? ownerLabel || 'unavailable' : 'No query yet'}</span>
+                                        <span className={`status-badge ${outcome.meta?.cache === 'HIT' ? 'status-hit' : 'status-miss'}`}>
+                                            {outcome.meta?.cache || '—'}
+                                        </span>
+                                    </div>
+                                    <p>{outcome.meta
+                                        ? `Route reported for "${outcome.meta.cacheKey}".`
+                                        : 'Run a search to see which node owns its cache key.'}</p>
+                                    <p className="topology-note">Node positions show membership only; actual hash-token positions are not exposed by the gateway.</p>
                                 </div>
                             </div>
                         </section>
-                        <section className="node-card card">
-                            <div className="node-title"><span className="live-dot" /><span className="mono">gateway-origin</span><span className="node-status">up</span></div>
-                            <dl><div><dt>Entries</dt><dd>{cacheStats.size ?? 0}/{cacheStats.capacity ?? 0}</dd></div><div><dt>Hits / Miss</dt><dd>{cacheStats.hits ?? 0}/{cacheStats.misses ?? 0}</dd></div><div><dt>Memory</dt><dd>{formatBytes(cacheStats.bytesUsed)}</dd></div></dl>
+
+                        <section className="card node-list-card" aria-label="Cache node statistics">
+                            <div className="card-heading">
+                                <div><h2>Node Health & Stats</h2><p>Refreshed with gateway metrics every five seconds.</p></div>
+                                <span className="mono muted">{nodes.length} configured</span>
+                            </div>
+                            {!stats ? (
+                                <div className="empty-state">Waiting for gateway stats.</div>
+                            ) : nodes.length === 0 ? (
+                                <div className="empty-state">No cache nodes are configured.</div>
+                            ) : (
+                                <div className="node-grid">
+                                    {nodes.map((node, index) => {
+                                        const nodeHits = node.hits ?? 0;
+                                        const nodeMisses = node.misses ?? 0;
+                                        const nodeHitRate = nodeHits + nodeMisses
+                                            ? ((nodeHits / (nodeHits + nodeMisses)) * 100).toFixed(1)
+                                            : '0.0';
+                                        const isOwner = node.nodeId === ownerLabel;
+                                        return (
+                                            <article
+                                                className={`node-card ${node.online ? 'is-online' : 'is-offline'}`}
+                                                key={node.nodeId}
+                                                style={{ '--node-color': ['var(--primary)', 'var(--chart-2)', 'var(--chart-3)'][index % 3] }}
+                                            >
+                                                <div className="node-title">
+                                                    <span className={`health-dot ${node.online ? 'is-up' : 'is-down'}`} />
+                                                    <span className="mono node-id">{node.nodeId}</span>
+                                                    {isOwner && <span className="owner-badge">last owner</span>}
+                                                    <span className={`node-status ${node.online ? '' : 'is-offline'}`}>{node.online ? 'up' : 'down'}</span>
+                                                </div>
+                                                {!node.online && node.error && <p className="node-error">{node.error}</p>}
+                                                <dl>
+                                                    <div><dt>Entries</dt><dd>{node.size ?? 0} / {node.capacity ?? 0}</dd></div>
+                                                    <div><dt>Hits / Misses</dt><dd>{nodeHits} / {nodeMisses}</dd></div>
+                                                    <div><dt>Hit rate</dt><dd>{nodeHitRate}%</dd></div>
+                                                    <div><dt>Memory</dt><dd>{formatBytes(node.bytesUsed)}</dd></div>
+                                                </dl>
+                                            </article>
+                                        );
+                                    })}
+                                </div>
+                            )}
                         </section>
                     </div>
                 )}
@@ -369,8 +464,8 @@ export default function App() {
                         <section className="card table-card">
                             <div className="table-wrap"><table><thead><tr><th>Rank</th><th>Key</th><th>Owner</th><th>Hits</th><th>Size</th><th>TTL Left</th><th className="align-right">Actions</th></tr></thead>
                                 <tbody>{cacheView.entries.length ? cacheView.entries.map((entry) => (
-                                    <tr key={entry.key}>
-                                        <td className="mono">#{entry.rank}</td><td className="mono key-cell" title={entry.key}>{entry.key}</td><td className="mono"><span className="owner-dot" />origin</td><td className="mono">{entry.hits}</td><td className="mono">{formatBytes(entry.sizeBytes)}</td><td className="mono">{entry.ttlRemainingMs == null ? 'forever' : `${Math.max(0, Math.round(entry.ttlRemainingMs / 1000))}s`}</td>
+                                    <tr key={`${entry.nodeId || 'gateway-local'}:${entry.key}`}>
+                                        <td className="mono">#{entry.rank}</td><td className="mono key-cell" title={entry.key}>{entry.key}</td><td className="mono"><span className="owner-dot" />{entry.nodeId || 'gateway-local'}</td><td className="mono">{entry.hits}</td><td className="mono">{formatBytes(entry.sizeBytes)}</td><td className="mono">{entry.ttlRemainingMs == null ? 'forever' : `${Math.max(0, Math.round(entry.ttlRemainingMs / 1000))}s`}</td>
                                         <td className="align-right"><button type="button" className="row-button" onClick={() => handleDeleteKey(entry.key)}>DEL</button></td>
                                     </tr>
                                 )) : <tr><td colSpan="7" className="empty-state">No cached entries.</td></tr>}</tbody>

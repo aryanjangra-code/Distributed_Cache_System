@@ -55,6 +55,9 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .brand-name { font-size: 14px; font-weight: 650; letter-spacing: -.01em; }
 .version-chip, .node-chip { height: 26px; display: inline-flex; align-items: center; gap: 7px; border: 1px solid var(--border); border-radius: 6px; background: var(--content); color: var(--muted-foreground); padding: 0 8px; font-size: 12px; white-space: nowrap; }
 .live-dot, .owner-dot { display: inline-block; width: 8px; height: 8px; border-radius: 999px; background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 12%, transparent); }
+.health-dot { display: inline-block; flex: 0 0 auto; width: 8px; height: 8px; border-radius: 999px; background: var(--placeholder); }
+.health-dot.is-up { background: var(--success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--success) 12%, transparent); }
+.health-dot.is-down { background: var(--error); box-shadow: 0 0 0 3px color-mix(in srgb, var(--error) 12%, transparent); }
 .icon-button { width: 32px; height: 32px; border: 1px solid var(--border); border-radius: 7px; background: var(--content); color: var(--muted-foreground); display: grid; place-items: center; }
 .tab-nav { display: flex; gap: 4px; overflow-x: auto; padding-bottom: 8px; scrollbar-width: none; }
 .tab-nav::-webkit-scrollbar { display: none; }
@@ -116,7 +119,7 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .status-badge { display: inline-flex; border-radius: 5px; padding: 3px 7px; font-family: ui-monospace, monospace; font-size: 11px; font-weight: 700; }
 .status-hit { background: color-mix(in srgb, var(--success) 12%, transparent); color: var(--success); }
 .status-miss { background: color-mix(in srgb, var(--warning) 12%, transparent); color: var(--warning); }
-.topology-grid { display: grid; grid-template-columns: minmax(0, 1fr) 380px; gap: 20px; }
+.topology-grid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px; }
 .ring-card { padding: 16px 20px; }
 .ring-card .card-heading { border: 0; padding: 0 0 12px; }
 .ring-layout { display: flex; align-items: center; gap: 24px; }
@@ -124,15 +127,23 @@ button:disabled { cursor: not-allowed; opacity: .45; }
 .ring-details { flex: 1; }
 .ring-details h3 { margin: 0 0 8px; font-size: 13px; }
 .ring-details p { color: var(--muted-foreground); font-size: 12px; line-height: 1.7; }
-.distribution-row { display: flex; justify-content: space-between; margin: 16px 0 7px; font-family: ui-monospace, monospace; font-size: 12px; }
-.distribution-track { height: 8px; border: 1px solid var(--border); border-radius: 999px; background: var(--content); overflow: hidden; }
-.distribution-track div { height: 100%; border-radius: 999px; background: var(--primary); }
-.node-card { padding: 16px; }
-.node-title { display: flex; align-items: center; gap: 9px; font-size: 13px; }
+.owner-callout { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 42px; border: 1px solid var(--border); border-radius: 7px; background: var(--background); padding: 8px 10px; }
+.owner-callout > .mono:first-child { min-width: 0; overflow-wrap: anywhere; font-size: 13px; font-weight: 650; }
+.topology-note { border-left: 2px solid var(--border); padding-left: 10px; }
+.node-list-card { overflow: hidden; }
+.node-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; padding: 16px; }
+.node-card { position: relative; min-width: 0; overflow: hidden; border: 1px solid var(--border); border-radius: 8px; background: var(--background); padding: 14px; }
+.node-card::before { position: absolute; inset: 0 0 auto; height: 2px; background: var(--node-color); content: ""; }
+.node-card.is-offline { background: color-mix(in srgb, var(--error) 3%, var(--background)); }
+.node-title { display: flex; align-items: center; gap: 9px; min-height: 24px; font-size: 13px; }
+.node-id { min-width: 0; overflow-wrap: anywhere; }
+.owner-badge { border: 1px solid color-mix(in srgb, var(--primary) 30%, var(--border)); border-radius: 5px; background: color-mix(in srgb, var(--primary) 8%, transparent); color: var(--primary); padding: 2px 6px; font-size: 10px; white-space: nowrap; }
+.node-error { margin: 8px 0 0; color: var(--error); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .node-status { margin-left: auto; color: var(--success); font-family: ui-monospace, monospace; font-size: 11px; }
-.node-card dl { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; border-top: 1px solid var(--border); margin: 12px 0 0; padding-top: 12px; }
+.node-status.is-offline { color: var(--error); }
+.node-card dl { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 8px; border-top: 1px solid var(--border); margin: 12px 0 0; padding-top: 12px; }
 .node-card dt { color: var(--muted-foreground); font-size: 11px; }
-.node-card dd { margin: 3px 0 0; font-family: ui-monospace, monospace; font-size: 12px; }
+.node-card dd { margin: 3px 0 0; font-family: ui-monospace, monospace; font-size: 12px; overflow-wrap: anywhere; }
 .cache-controls { padding: 16px 20px; }
 .cache-controls .card-heading { border: 0; padding: 0 0 12px; }
 .danger-button { height: 32px; border: 1px solid var(--border); border-radius: 6px; background: var(--content); color: var(--error); padding: 0 12px; font-size: 12px; }
@@ -170,7 +181,7 @@ tbody tr:last-child { border-bottom: 0; }
 
 @media (max-width: 900px) {
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-    .topology-grid, .corpus-grid { grid-template-columns: 1fr; }
+    .corpus-grid { grid-template-columns: 1fr; }
     .ring-layout { align-items: flex-start; }
 }
 @media (max-width: 640px) {
@@ -190,6 +201,7 @@ tbody tr:last-child { border-bottom: 0; }
     .manual-set .primary-button { width: 100%; }
     .ring-layout { flex-direction: column; }
     .hash-ring { width: 260px; max-width: 100%; margin: 0 auto; }
+    .node-grid { grid-template-columns: 1fr; padding: 12px; }
 }
 @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
