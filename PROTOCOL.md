@@ -25,6 +25,7 @@
   - Every response echoes the request's `"id"`. This allows one pooled TCP connection per node to carry multiple concurrent in-flight requests and match responses out of order.
   - If a request cannot be parsed as JSON or lacks a valid `"id"`, the node responds with `"id": null` and error code `BAD_REQUEST`.
 - **Connection Behavior:** Persistent connections are expected (one pooled client per node in the router). On `SIGTERM`/`SIGINT`, the node stops accepting new connections, lets in-flight responses flush, and closes open sockets cleanly.
+- **Gateway Client Timeouts:** `TcpCacheClient` bounds each TCP connection attempt with `connectTimeoutMs` (default `200 ms`). The connect timeout defaults to the request `timeoutMs`; both can be configured independently by the gateway. A timeout destroys the socket and rejects pending requests instead of waiting indefinitely.
 
 ---
 

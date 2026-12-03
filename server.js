@@ -19,6 +19,7 @@ const { search, normalizeQuery } = require('./search');
 const LRUCache = require('./lru');
 const AsyncCache = require('./cache');
 const { createMongoDocumentStore } = require('./mongo-store');
+const RemoteCache = require('./remote-cache');
 
 const MAX_QUERY_LENGTH = 200;
 const DEFAULT_PAGE = 1;
@@ -61,7 +62,7 @@ function loadCorpus(filePath) {
 
 async function loadStartupCorpus(filePath, documentRepository) {
     if (!documentRepository) return loadCorpus(filePath);
-    return validateCorpus(await documentRepository.loadOrSeed(() => loadCorpus(filePath)));
+    return validateCorpus(await documentRepository.loadDocuments());
 }
 
 // ---------- Helpers ----------
@@ -100,7 +101,8 @@ function buildApp(
         searchRateLimit = 60,
         apiRateLimit = 120,
         logger = console,
-        documentRepository = null
+        documentRepository = null,
+        cacheMode = cache.mode || 'local'
     } = {}
 ) {
     const app = express();
@@ -143,6 +145,7 @@ function buildApp(
                 meta: {
                     cache: cacheStatus,
                     cacheKey,
+                    routeNode: null,
                     tokens: [],
                     latencyMs: roundMs(performance.now() - started),
                     bypassed: bypass
@@ -167,6 +170,7 @@ function buildApp(
         }
 
         const cacheKey = `search:${tokens.join(' ')}`;
+        const owner = typeof cache.ownerOf === 'function' ? cache.ownerOf(cacheKey) : null;
         let ranked;
         let status;
 
@@ -185,7 +189,10 @@ function buildApp(
         const results = hydratePointers(pagePointers);
         const latencyMs = roundMs(performance.now() - started);
 
-        logger.log(`Cache ${status.toUpperCase()}: ${JSON.stringify(cacheKey)} (${latencyMs}ms)`);
+        logger.log(
+            `Cache ${status.toUpperCase()} route=${owner?.id || 'local'}: ` +
+            `${JSON.stringify(cacheKey)} (${latencyMs}ms)`
+        );
 
         res.set('X-Cache', status.toUpperCase());
         return res.json({
@@ -197,6 +204,7 @@ function buildApp(
             meta: {
                 cache: status.toUpperCase(),
                 cacheKey,
+                routeNode: owner?.id ?? null,
                 tokens,
                 latencyMs,
                 bypassed: bypass
@@ -212,9 +220,11 @@ function buildApp(
             uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
             documents: documentStore.size,
             storage: documentRepository ? 'mongodb' : 'local',
+            cacheMode,
             cache: {
                 size: cacheStats.size,
-                capacity: cacheStats.capacity
+                capacity: cacheStats.capacity,
+                mode: cacheMode
             }
         });
     });
@@ -225,6 +235,7 @@ function buildApp(
             uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
             documents: documentStore.size,
             storage: documentRepository ? 'mongodb' : 'local',
+            cacheMode,
             index: getIndexStats(),
             cache: await cache.stats()
         });
@@ -419,14 +430,70 @@ function buildApp(
 
 // ---------- Startup ----------
 
-function readIntEnv(name, fallback, { min, max }) {
-    const raw = process.env[name];
+function readIntEnv(name, fallback, { min, max }, env = process.env) {
+    const raw = env[name];
     if (raw === undefined || raw === '') return fallback;
     const n = Number(raw);
     if (!Number.isInteger(n) || n < min || n > max) {
         throw new Error(`${name} must be an integer between ${min} and ${max}, got "${raw}"`);
     }
     return n;
+}
+
+function createCacheFromEnv(env = process.env, logger = console) {
+    const mode = (env.CACHE_MODE || 'local').trim().toLowerCase();
+    if (mode !== 'local' && mode !== 'cluster') {
+        throw new Error(`CACHE_MODE must be "local" or "cluster", got "${env.CACHE_MODE}"`);
+    }
+
+    const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 }, env);
+    if (mode === 'local') {
+        const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 }, env);
+        const maxBytes = readIntEnv(
+            'CACHE_MAX_BYTES',
+            16 * 1024 * 1024,
+            { min: 1, max: 2147483647 },
+            env
+        );
+        const cache = new AsyncCache(new LRUCache(capacity, { ttlMs, maxBytes }));
+        cache.mode = mode;
+        return cache;
+    }
+
+    if (!env.NODES || !env.NODES.trim()) {
+        throw new Error('NODES is required when CACHE_MODE=cluster');
+    }
+    const timeoutMs = readIntEnv(
+        'CACHE_NODE_TIMEOUT_MS',
+        200,
+        { min: 1, max: 2147483647 },
+        env
+    );
+    const connectTimeoutMs = readIntEnv(
+        'CACHE_CONNECT_TIMEOUT_MS',
+        timeoutMs,
+        { min: 1, max: 2147483647 },
+        env
+    );
+    const vnodes = readIntEnv('CACHE_VNODES', 150, { min: 1, max: 100000 }, env);
+    const healthCheckIntervalMs = readIntEnv(
+        'CACHE_HEALTH_INTERVAL_MS',
+        1000,
+        { min: 1, max: 2147483647 },
+        env
+    );
+    const cache = new RemoteCache({
+        nodes: env.NODES,
+        secret: env.NODE_SECRET || '',
+        timeoutMs,
+        connectTimeoutMs,
+        vnodes,
+        healthCheckIntervalMs,
+        defaultTtlMs: ttlMs,
+        logger
+    });
+    cache.mode = mode;
+    return cache;
 }
 
 async function start() {
@@ -438,9 +505,6 @@ async function start() {
 
     try {
         port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
-        const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 });
-        const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 });
-        const maxBytes = readIntEnv('CACHE_MAX_BYTES', 16 * 1024 * 1024, { min: 1, max: 2147483647 });
         corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
 
         if (process.env.MONGODB_URI) {
@@ -453,7 +517,7 @@ async function start() {
         corpus = await loadStartupCorpus(corpusPath, documentRepository);
         clearIndex();
         corpus.forEach((doc) => indexDocument(doc));
-        cache = new AsyncCache(new LRUCache(capacity, { ttlMs, maxBytes }));
+        cache = createCacheFromEnv(process.env);
     } catch (error) {
         if (documentRepository) await documentRepository.close();
         throw new Error(`Startup failed: ${error.message}`, { cause: error });
@@ -465,26 +529,58 @@ async function start() {
         `${documentRepository ? 'MongoDB Atlas' : corpusPath}.`
     );
 
-    const app = buildApp(cache, { documentRepository });
+    const app = buildApp(cache, { documentRepository, cacheMode: cache.mode });
     const server = app.listen(port, () =>
         console.log(`Search API Gateway running on port ${port}`)
     );
+
+    let cleanupPromise;
+    const cleanup = () => {
+        if (!cleanupPromise) {
+            cleanupPromise = (async () => {
+                if (typeof cache.close === 'function') await cache.close();
+                if (documentRepository) await documentRepository.close();
+            })();
+        }
+        return cleanupPromise;
+    };
+
+    const shutdown = (signal) => {
+        console.log(`Search API Gateway shutting down (${signal})...`);
+        if (!server.listening) {
+            cleanup().catch((error) =>
+                console.error('Could not close gateway resources:', error.message)
+            );
+            return;
+        }
+        server.close((error) => {
+            if (error) {
+                console.error('Could not close HTTP server:', error.message);
+                process.exitCode = 1;
+            }
+        });
+    };
+
     server.on('error', (error) => {
         console.error(`Could not listen on port ${port}:`, error.message);
-        if (documentRepository) {
-            documentRepository.close().catch((closeError) =>
-                console.error('Could not close MongoDB connection:', closeError.message)
-            );
-        }
         process.exitCode = 1;
+        process.removeListener('SIGINT', onSigint);
+        process.removeListener('SIGTERM', onSigterm);
+        cleanup().catch((closeError) =>
+            console.error('Could not close gateway resources:', closeError.message)
+        );
     });
     server.on('close', () => {
-        if (documentRepository) {
-            documentRepository.close().catch((error) =>
-                console.error('Could not close MongoDB connection:', error.message)
-            );
-        }
+        process.removeListener('SIGINT', onSigint);
+        process.removeListener('SIGTERM', onSigterm);
+        cleanup().catch((error) =>
+            console.error('Could not close gateway resources:', error.message)
+        );
     });
+    const onSigint = () => shutdown('SIGINT');
+    const onSigterm = () => shutdown('SIGTERM');
+    process.once('SIGINT', onSigint);
+    process.once('SIGTERM', onSigterm);
     return server;
 }
 
@@ -495,4 +591,10 @@ if (require.main === module) {
     });
 }
 
-module.exports = { buildApp, loadCorpus, loadStartupCorpus, start };
+module.exports = {
+    buildApp,
+    createCacheFromEnv,
+    loadCorpus,
+    loadStartupCorpus,
+    start
+};

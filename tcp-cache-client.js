@@ -6,12 +6,26 @@ const DEFAULT_TIMEOUT_MS = 200;
 const MAX_RESPONSE_LINE_BYTES = 4 * 1024 * 1024;
 
 class TcpCacheClient {
-    constructor({ host, port, secret = '', timeoutMs = DEFAULT_TIMEOUT_MS, logger = console }) {
+    constructor({
+        host,
+        port,
+        secret = '',
+        timeoutMs = DEFAULT_TIMEOUT_MS,
+        connectTimeoutMs = timeoutMs,
+        logger = console
+    }) {
         this.host = host;
         this.port = port;
         this.secret = secret;
         this.timeoutMs = timeoutMs;
+        this.connectTimeoutMs = connectTimeoutMs;
         this.logger = logger;
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+            throw new RangeError('timeoutMs must be a positive finite number');
+        }
+        if (!Number.isFinite(connectTimeoutMs) || connectTimeoutMs <= 0) {
+            throw new RangeError('connectTimeoutMs must be a positive finite number');
+        }
 
         this.socket = null;
         this.buffer = Buffer.alloc(0);
@@ -28,10 +42,16 @@ class TcpCacheClient {
 
         this.connectPromise = new Promise((resolve, reject) => {
             const socket = net.createConnection({ host: this.host, port: this.port });
+            const connectTimer = setTimeout(() => {
+                socket.destroy(
+                    new Error(`Cache connection timed out after ${this.connectTimeoutMs}ms`)
+                );
+            }, this.connectTimeoutMs);
             socket.setEncoding('utf8');
             this.socket = socket;
 
             socket.once('connect', () => {
+                clearTimeout(connectTimer);
                 this.connected = true;
                 socket.setKeepAlive(true);
                 if (this.secret) {
@@ -54,10 +74,14 @@ class TcpCacheClient {
 
             socket.on('data', (chunk) => this._onData(chunk));
             socket.once('error', (error) => {
+                clearTimeout(connectTimer);
                 this._onDisconnect(error);
                 reject(error);
             });
-            socket.once('close', () => this._onDisconnect());
+            socket.once('close', () => {
+                clearTimeout(connectTimer);
+                this._onDisconnect();
+            });
         }).finally(() => {
             this.connectPromise = null;
         });
@@ -66,10 +90,14 @@ class TcpCacheClient {
     }
 
     close() {
-        if (this.socket && !this.socket.destroyed) {
-            this.socket.end();
-        }
+        if (!this.socket || this.socket.destroyed) return Promise.resolve();
+
         this.connected = false;
+        this.authenticated = false;
+        return new Promise((resolve) => {
+            this.socket.once('close', resolve);
+            this.socket.end();
+        });
     }
 
     _onDisconnect(error) {

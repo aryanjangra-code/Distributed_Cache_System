@@ -97,32 +97,31 @@ test('corpus indexing, smoothed TF-IDF, word-order invariance, and cleanup', () 
     assert.equal(documentStore.size, corpus.length);
 });
 
-test('startup corpus loader uses persisted documents when a repository is configured', async () => {
-    let seededCount = 0;
+test('startup loads MongoDB documents without reading the local corpus', async () => {
+    let loaded = false;
     const repository = {
-        async loadOrSeed(loadSeedDocuments) {
-            const seedDocuments = loadSeedDocuments();
-            seededCount = seedDocuments.length;
+        async loadDocuments() {
+            loaded = true;
             return [{ id: 'atlas-doc', title: 'Atlas document', text: 'loaded from MongoDB' }];
         }
     };
 
-    const corpus = await loadStartupCorpus(CORPUS_PATH, repository);
-    assert.equal(seededCount, 100);
+    const corpus = await loadStartupCorpus('/path/that/does/not/exist.json', repository);
+    assert.equal(loaded, true);
     assert.deepEqual(corpus, [
         { id: 'atlas-doc', title: 'Atlas document', text: 'loaded from MongoDB' }
     ]);
 });
 
-test('startup does not require the local corpus when Atlas already has documents', async () => {
+test('startup accepts an empty MongoDB collection without falling back to the local corpus', async () => {
     const repository = {
-        async loadOrSeed(loadSeedDocuments) {
-            return [{ id: 8, title: 'Atlas title', text: 'Atlas body' }];
+        async loadDocuments() {
+            return [];
         }
     };
 
     const corpus = await loadStartupCorpus('/path/that/does/not/exist.json', repository);
-    assert.deepEqual(corpus, [{ id: 8, title: 'Atlas title', text: 'Atlas body' }]);
+    assert.deepEqual(corpus, []);
 });
 
 // ============================================================================

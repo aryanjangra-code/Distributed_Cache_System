@@ -9,6 +9,8 @@ An in-memory cache and full-text search project built with Node.js and Express.
 - Cache entry TTLs, hit/miss statistics, byte accounting, entry-count capacity, and byte-size capacity.
 - Single-flight request coalescing for cache misses.
 - A cache-aside `/api/search` endpoint. Query tokens are normalized and de-duplicated, and equivalent queries reuse cache entries.
+- Local or cluster cache mode, with the gateway routing to shared-nothing TCP cache nodes through the consistent-hash ring.
+- Gateway fallback to the search index when a routed cache node misses or is unreachable.
 - Cache management and document endpoints for inspection, manual writes, resizing, flushing, adding documents, and deleting documents.
 - Write-through invalidation: cache entries are cleared after corpus document changes.
 - A React search frontend in `frontend/` with debounced search, pagination, latency, and cache hit/miss badges.
@@ -18,9 +20,7 @@ An in-memory cache and full-text search project built with Node.js and Express.
 
 ## Planned
 
-- Multiple distributed cache nodes over raw TCP/IP sockets.
-- Consistent-hash routing across cache nodes.
-- Node health checking, failure handling, and optional cross-node replication.
+- Optional cross-node replication.
 - Versioned cache keys and durable index-version tracking.
 - A live React control-plane dashboard showing the hash ring, per-node stats, and node failures.
 - Production deployment configuration and distributed cache observability.
@@ -39,14 +39,64 @@ npm start
 npm test
 ```
 
-The server reads `PORT`, `CACHE_CAPACITY`, `CACHE_TTL_MS`, `CACHE_MAX_BYTES`, and `CORPUS_PATH` environment variables.
+The server reads `PORT`, `CACHE_MODE`, `CACHE_CAPACITY`, `CACHE_TTL_MS`, `CACHE_MAX_BYTES`, and `CORPUS_PATH` environment variables. Cluster mode additionally reads `NODES`, `NODE_SECRET`, `CACHE_NODE_TIMEOUT_MS`, `CACHE_CONNECT_TIMEOUT_MS`, `CACHE_HEALTH_INTERVAL_MS`, and `CACHE_VNODES`.
+
+### Distributed cache mode
+
+The gateway defaults to local cache mode. To route cache operations to independent TCP cache nodes, configure:
+
+```env
+CACHE_MODE=cluster
+NODES=node-a@cache-a.example.com:7001,node-b@cache-b.example.com:7001,node-c@cache-c.example.com:7001
+NODE_SECRET=shared-node-secret
+CACHE_NODE_TIMEOUT_MS=500
+CACHE_CONNECT_TIMEOUT_MS=500
+CACHE_HEALTH_INTERVAL_MS=1000
+CACHE_VNODES=150
+CACHE_TTL_MS=300000
+```
+
+Set the same `NODE_SECRET` on each cache node. `NODES` is a comma-separated list of `id@host:port` entries reachable from the gateway. `CACHE_NODE_TIMEOUT_MS` bounds node requests; `CACHE_CONNECT_TIMEOUT_MS` bounds establishing a connection and defaults to the request timeout. Increase them if the gateway and cache nodes communicate over higher-latency networks. `CACHE_HEALTH_INTERVAL_MS` controls how often the gateway pings every configured node. `CACHE_VNODES` controls virtual ring points per node. The gateway closes its TCP connections when its HTTP server shuts down.
+
+The health loop removes nodes that fail PING from the active hash ring and restores them after a successful PING. During detection, an unavailable owner can still cause a cache miss; the gateway recomputes from its in-memory index. After the node is removed, affected keys route to their next live owner. If all nodes are offline, searches still recompute at the gateway without cache storage.
+
+#### Manual three-node smoke test
+
+Open three terminals and start one node in each:
+
+```bash
+NODE_ID=node-a NODE_PORT=7001 NODE_SECRET=dev-secret npm run start:node
+NODE_ID=node-b NODE_PORT=7002 NODE_SECRET=dev-secret npm run start:node
+NODE_ID=node-c NODE_PORT=7003 NODE_SECRET=dev-secret npm run start:node
+```
+
+In a fourth terminal, start the gateway with the same shared secret:
+
+```bash
+CACHE_MODE=cluster \
+NODES=node-a@127.0.0.1:7001,node-b@127.0.0.1:7002,node-c@127.0.0.1:7003 \
+NODE_SECRET=dev-secret \
+CACHE_NODE_TIMEOUT_MS=500 \
+CACHE_VNODES=150 \
+npm start
+```
+
+Run a query twice, then try other query terms:
+
+```bash
+curl -s 'http://localhost:3000/api/search?q=javascript'
+curl -s 'http://localhost:3000/api/search?q=javascript'
+curl -s 'http://localhost:3000/api/search?q=react'
+```
+
+The first request should report `meta.cache: "MISS"` and the repeat should report `"HIT"`. `meta.routeNode` and the gateway log's `route=...` field show the ring-selected node. Query variations may route to different nodes. These use development-only credentials; do not expose cache-node ports publicly without appropriate network controls.
 
 ### MongoDB Atlas
 
-1. Copy `.env.example` to `.env` and replace the placeholders with your Atlas connection string. Never commit `.env` or paste the URI into source files.
+1. Set `MONGODB_URI` to your Atlas connection string in the environment or a local `.env` file. Never commit `.env` or paste the URI into source files.
 2. Set `MONGODB_DB` to the database name you want (default: `distributed_cache`).
 3. Ensure the Atlas network access list allows the machine running the gateway, then start with `npm start`.
 
-The gateway reuses one MongoDB client for its lifetime. On startup it loads the `documents` collection into the search index. If that collection is empty, the current `CORPUS_PATH` corpus is inserted once as initial data. Adding/deleting documents through the API writes to MongoDB before updating the in-memory index; persistence errors fail the request rather than pretending the write succeeded. With `MONGODB_URI` unset, the server continues to use the local JSON corpus.
+The gateway reuses one MongoDB client for its lifetime. When `MONGODB_URI` is set, startup loads only the `documents` collection into the search index; it does not read or seed from `corpus.json`. Documents should contain `title` and `text`, with `id` or MongoDB's `_id` serving as the document ID. An empty collection starts with an empty index and can be populated through the API or Atlas. Adding/deleting documents through the API writes to MongoDB before updating the in-memory index; persistence errors fail the request rather than pretending the write succeeded. With `MONGODB_URI` unset, the server uses the local JSON corpus, so configure Atlas before deleting that file.
 
 Searches do not query MongoDB on each cache miss: the full document corpus is indexed in gateway memory at startup, and cache misses run the search against that in-memory index. Atlas is the durable origin for startup loads and document mutations.
