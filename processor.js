@@ -13,8 +13,9 @@ function processText(text) {
     if (typeof text !== 'string') return [];
 
     return text
+        .normalize('NFKC')
         .toLowerCase()
-        .replace(/[^a-z0-9\s\.\+\-\(\)#]/g, ' ')
+        .replace(/[^\p{L}\p{M}\p{N}\s\.\+\-\(\)#]/gu, ' ')
         .split(/\s+/)
         .map(word => word.replace(EDGE_PUNCTUATION, ''))
         .filter(word => word.length > 0 && !STOP_WORDS.has(word));

@@ -1,6 +1,7 @@
 'use strict';
 
 const { processText } = require('./processor');
+const crypto = require('node:crypto');
 
 const invertedIndex = new Map();
 const documentStore = new Map();
@@ -8,10 +9,29 @@ const documentLengths = new Map();
 const titleTokenSets = new Map();
 
 let indexVersion = 0;
+const documentHashes = new Map();
+let fingerprintXor = 0n;
+let fingerprintSum = 0n;
+
+function hashDocument(doc) {
+    const payload = JSON.stringify([doc.id, doc.title, doc.text]);
+    return BigInt(`0x${crypto.createHash('sha256').update(payload).digest('hex').slice(0, 16)}`);
+}
+
+function getCorpusFingerprint() {
+    return `${fingerprintXor.toString(16).padStart(16, '0')}:${fingerprintSum.toString(16)}`;
+}
 
 function removeDocument(docId) {
     const existing = documentStore.get(docId);
     if (!existing) return false;
+
+    const hash = documentHashes.get(docId);
+    if (hash !== undefined) {
+        fingerprintXor ^= hash;
+        fingerprintSum = fingerprintSum - hash;
+        documentHashes.delete(docId);
+    }
 
     const tokens = new Set(processText(`${existing.title} ${existing.text}`));
     for (const token of tokens) {
@@ -46,6 +66,10 @@ function indexDocument(doc) {
     }
 
     documentStore.set(doc.id, { id: doc.id, title: doc.title, text: doc.text });
+    const hash = hashDocument(doc);
+    documentHashes.set(doc.id, hash);
+    fingerprintXor ^= hash;
+    fingerprintSum += hash;
 
     const titleTokens = processText(doc.title);
     const bodyTokens = processText(doc.text);
@@ -72,6 +96,9 @@ function clearIndex() {
     documentStore.clear();
     documentLengths.clear();
     titleTokenSets.clear();
+    documentHashes.clear();
+    fingerprintXor = 0n;
+    fingerprintSum = 0n;
     indexVersion += 1;
 }
 
@@ -139,6 +166,7 @@ module.exports = {
     indexDocument,
     removeDocument,
     clearIndex,
+    getCorpusFingerprint,
     nextDocumentId,
     getIndexStats,
     getTermInfo,
