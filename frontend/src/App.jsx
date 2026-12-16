@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 
-const API_URL = import.meta.env.VITE_API_URL || 'http://localhost:3000';
+const API_URL = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:3000' : '');
 const PAGE_LIMIT = 10;
 
 const Icon = ({ name, size = 16, className = '' }) => {
@@ -27,8 +27,16 @@ const formatBytes = (bytes) => {
 };
 
 async function apiFetch(path, options) {
-    const response = await fetch(`${API_URL}${path}`, options);
+    let response;
+    try {
+        response = await fetch(`${API_URL}${path}`, options);
+    } catch {
+        throw new Error('server is waking up');
+    }
     const data = await response.json().catch(() => ({}));
+    if (response.status === 403) throw new Error(data.error || 'Origin is blocked');
+    if (response.status === 429) throw new Error('Rate limit reached');
+    if (response.status === 401) throw new Error('401: Admin session expired');
     if (!response.ok) throw new Error(data.error || `Request failed (${response.status})`);
     return data;
 }
@@ -39,10 +47,14 @@ export default function App() {
     const [query, setQuery] = useState('c++ algorithms');
     const [page, setPage] = useState(1);
     const [bypass, setBypass] = useState(false);
-    const [outcome, setOutcome] = useState({ key: '', results: [], totalResults: 0, totalPages: 0, meta: null, error: '' });
+    const [outcome, setOutcome] = useState({ key: '', results: [], totalResults: 0, totalPages: 0, capped: false, pointerCap: 500, meta: null, error: '' });
     const [stats, setStats] = useState(null);
     const [cacheView, setCacheView] = useState({ stats: null, entries: [] });
     const [documents, setDocuments] = useState([]);
+    const [documentPage, setDocumentPage] = useState(1);
+    const [documentMeta, setDocumentMeta] = useState({ total: 0, totalPages: 0 });
+    const [adminToken, setAdminToken] = useState('');
+    const [unlockInput, setUnlockInput] = useState('');
     const [indexStats, setIndexStats] = useState(null);
     const [loading, setLoading] = useState(false);
     const [notice, setNotice] = useState('');
@@ -60,29 +72,50 @@ export default function App() {
 
     useEffect(() => {
         let mounted = true;
+        let timer;
+        let delay = 5000;
         const refresh = async () => {
+            if (document.hidden) {
+                timer = setTimeout(refresh, delay);
+                return;
+            }
             try {
-                const [statsData, cacheData, documentsData] = await Promise.all([
+                const [statsData, cacheData] = await Promise.all([
                     apiFetch('/api/stats'),
-                    apiFetch('/api/cache'),
-                    apiFetch('/api/documents')
+                    apiFetch('/api/cache' + (adminToken ? '?values=1' : ''))
                 ]);
                 if (!mounted) return;
                 setStats(statsData);
                 setCacheView(cacheData);
-                setDocuments(documentsData.documents || []);
-                setIndexStats(documentsData.stats || null);
+                setNotice('');
+                delay = 5000;
             } catch (error) {
-                if (mounted) setNotice(error.message);
+                if (!mounted) return;
+                setNotice(error.message);
+                delay = Math.min(delay * 2, 60000);
             }
+            timer = setTimeout(refresh, delay);
         };
         refresh();
-        const timer = setInterval(refresh, 5000);
         return () => {
             mounted = false;
-            clearInterval(timer);
+            if (timer) clearTimeout(timer);
         };
-    }, []);
+    }, [adminToken]);
+
+    useEffect(() => {
+        if (activeTab !== 'corpus') return undefined;
+        let mounted = true;
+        apiFetch(`/api/documents?page=${documentPage}&limit=25`)
+            .then((data) => {
+                if (!mounted) return;
+                setDocuments(data.documents || []);
+                setDocumentMeta({ total: data.total || 0, totalPages: data.totalPages || 0 });
+                setIndexStats(data.stats || null);
+            })
+            .catch((error) => setNotice(error.message));
+        return () => { mounted = false; };
+    }, [activeTab, documentPage]);
 
     useEffect(() => {
         const handleShortcut = (event) => {
@@ -99,7 +132,7 @@ export default function App() {
     const executeSearch = async (requestQuery = query, requestPage = page, useBypass = bypass) => {
         const trimmed = requestQuery.trim();
         if (!trimmed) {
-            setOutcome({ key: '', results: [], totalResults: 0, totalPages: 0, meta: null, error: '' });
+            setOutcome({ key: '', results: [], totalResults: 0, totalPages: 0, capped: false, pointerCap: 500, meta: null, error: '' });
             setLoading(false);
             return;
         }
@@ -114,11 +147,13 @@ export default function App() {
                 results: data.results || [],
                 totalResults: data.totalResults ?? 0,
                 totalPages: data.totalPages ?? 0,
+                capped: data.capped ?? false,
+                pointerCap: data.pointerCap ?? 500,
                 meta: data.meta || null,
                 error: ''
             });
         } catch (error) {
-            setOutcome({ key, results: [], totalResults: 0, totalPages: 0, meta: null, error: error.message });
+            setOutcome({ key, results: [], totalResults: 0, totalPages: 0, capped: false, pointerCap: 500, meta: null, error: error.message });
         } finally {
             setLoading(false);
         }
@@ -139,15 +174,12 @@ export default function App() {
 
     const refreshCache = async () => {
         try {
-            const [statsData, cacheData, docsData] = await Promise.all([
+            const [statsData, cacheData] = await Promise.all([
                 apiFetch('/api/stats'),
-                apiFetch('/api/cache'),
-                apiFetch('/api/documents')
+                apiFetch('/api/cache' + (adminToken ? '?values=1' : ''))
             ]);
             setStats(statsData);
             setCacheView(cacheData);
-            setDocuments(docsData.documents || []);
-            setIndexStats(docsData.stats || null);
         } catch (error) {
             setNotice(error.message);
         }
@@ -158,7 +190,10 @@ export default function App() {
         try {
             await apiFetch('/api/cache', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(adminToken ? { 'x-admin-token': adminToken } : {})
+                },
                 body: JSON.stringify({
                     key: manualKey,
                     value: (() => {
@@ -175,12 +210,18 @@ export default function App() {
     };
 
     const handleDeleteKey = async (key) => {
-        await apiFetch(`/api/cache?key=${encodeURIComponent(key)}`, { method: 'DELETE' });
+        await apiFetch(`/api/cache?key=${encodeURIComponent(key)}`, {
+            method: 'DELETE',
+            headers: adminToken ? { 'x-admin-token': adminToken } : {}
+        });
         await refreshCache();
     };
 
     const handleFlush = async () => {
-        await apiFetch('/api/cache', { method: 'DELETE' });
+        await apiFetch('/api/cache', {
+            method: 'DELETE',
+            headers: adminToken ? { 'x-admin-token': adminToken } : {}
+        });
         setNotice('Cache flushed');
         await refreshCache();
     };
@@ -190,7 +231,10 @@ export default function App() {
         try {
             await apiFetch('/api/documents', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(adminToken ? { 'x-admin-token': adminToken } : {})
+                },
                 body: JSON.stringify({ title: docTitle, text: docText })
             });
             setDocTitle('');
@@ -199,13 +243,17 @@ export default function App() {
             await refreshCache();
             await executeSearch(query, 1, bypass);
         } catch (error) {
+            if (error.message.startsWith('401')) setAdminToken('');
             setNotice(error.message);
         }
     };
 
     const handleDeleteDocument = async (id) => {
         try {
-            await apiFetch(`/api/documents/${id}`, { method: 'DELETE' });
+            await apiFetch(`/api/documents/${id}`, {
+                method: 'DELETE',
+                headers: adminToken ? { 'x-admin-token': adminToken } : {}
+            });
             setNotice(`Document ${id} removed`);
             await refreshCache();
             await executeSearch(query, 1, bypass);
@@ -258,6 +306,14 @@ export default function App() {
                             <span className="version-chip mono">index v{indexStats?.version ?? stats?.index?.version ?? 0}</span>
                         </div>
                         <div className="header-actions">
+                            {adminToken ? (
+                                <button type="button" className="icon-button" onClick={() => setAdminToken('')} title="Lock admin controls">Admin unlocked</button>
+                            ) : (
+                                <form onSubmit={(event) => { event.preventDefault(); if (unlockInput.trim()) { setAdminToken(unlockInput.trim()); setUnlockInput(''); } }} className="admin-unlock">
+                                    <input type="password" value={unlockInput} onChange={(event) => setUnlockInput(event.target.value)} placeholder="Admin token" aria-label="Admin token" />
+                                    <button type="submit" className="icon-button">Unlock admin</button>
+                                </form>
+                            )}
                             <span className="node-chip" role="status" aria-live="polite" aria-atomic="true">
                                 <span className={`health-dot ${stats && onlineNodes.length === nodes.length ? 'is-up' : 'is-down'}`} />
                                 {!stats ? 'Connecting' : clusterMode
@@ -327,6 +383,9 @@ export default function App() {
                                 <div><span>Ranked Documents</span><span className="mono muted">{loading ? 'searching...' : `${outcome.totalResults} matches`}</span></div>
                                 <span className="mono muted">{outcome.meta?.cacheKey || ''}</span>
                             </div>
+                            {outcome.capped && (
+                                <div className="notice">Showing top {outcome.pointerCap} of {outcome.totalResults} results</div>
+                            )}
                             {outcome.error && <div className="error-state">{outcome.error}</div>}
                             {!outcome.error && outcome.results.length === 0 && !loading && <div className="empty-state">No matching documents found.</div>}
                             {outcome.results.map((doc) => (
@@ -453,12 +512,12 @@ export default function App() {
                 {activeTab === 'cache' && (
                     <div className="panel-enter stack">
                         <section className="card cache-controls">
-                            <div className="card-heading"><div><h2>Doubly Linked List Cache Inspector</h2><p>Live entries ordered MRU to LRU.</p></div><button type="button" className="danger-button" onClick={handleFlush}>Flush Cache</button></div>
+                            <div className="card-heading"><div><h2>Doubly Linked List Cache Inspector</h2><p>{adminToken ? 'Admin controls unlocked.' : 'Read-only visitor view.'}</p></div><button type="button" className="danger-button" onClick={handleFlush} disabled={!adminToken}>Flush Cache</button></div>
                             <form className="manual-set" onSubmit={handleManualSet}>
                                 <input value={manualKey} onChange={(event) => setManualKey(event.target.value)} placeholder="Cache key" aria-label="Cache key" className="mono" />
                                 <input value={manualValue} onChange={(event) => setManualValue(event.target.value)} placeholder="Opaque string value" aria-label="Cache value" className="mono" />
                                 <input type="number" min="1" max="3600" value={manualTtl} onChange={(event) => setManualTtl(Number(event.target.value))} aria-label="TTL seconds" className="mono" />
-                                <button type="submit" className="primary-button">SET</button>
+                                <button type="submit" className="primary-button" disabled={!adminToken}>SET</button>
                             </form>
                         </section>
                         <section className="card table-card">
@@ -466,7 +525,7 @@ export default function App() {
                                 <tbody>{cacheView.entries.length ? cacheView.entries.map((entry) => (
                                     <tr key={`${entry.nodeId || 'gateway-local'}:${entry.key}`}>
                                         <td className="mono">#{entry.rank}</td><td className="mono key-cell" title={entry.key}>{entry.key}</td><td className="mono"><span className="owner-dot" />{entry.nodeId || 'gateway-local'}</td><td className="mono">{entry.hits}</td><td className="mono">{formatBytes(entry.sizeBytes)}</td><td className="mono">{entry.ttlRemainingMs == null ? 'forever' : `${Math.max(0, Math.round(entry.ttlRemainingMs / 1000))}s`}</td>
-                                        <td className="align-right"><button type="button" className="row-button" onClick={() => handleDeleteKey(entry.key)}>DEL</button></td>
+                                        <td className="align-right"><button type="button" className="row-button" onClick={() => handleDeleteKey(entry.key)} disabled={!adminToken}>DEL</button></td>
                                     </tr>
                                 )) : <tr><td colSpan="7" className="empty-state">No cached entries.</td></tr>}</tbody>
                             </table></div>
@@ -481,15 +540,22 @@ export default function App() {
                             <form onSubmit={handleAddDocument}>
                                 <label htmlFor="doc-title">Title</label><input id="doc-title" required maxLength={200} value={docTitle} onChange={(event) => setDocTitle(event.target.value)} placeholder="e.g. Mastering Consistent Hashing" />
                                 <label htmlFor="doc-text">Body text</label><textarea id="doc-text" required maxLength={5000} rows="4" value={docText} onChange={(event) => setDocText(event.target.value)} placeholder="Virtual nodes keep key distribution balanced during failover..." />
-                                <button type="submit" className="primary-button">Index Document</button>
+                                <button type="submit" className="primary-button" disabled={!adminToken}>Index Document</button>
                             </form>
                             <div className="current-prefix mono">Current index version: v{indexStats?.version ?? 0}</div>
                         </section>
                         <section className="card document-card">
-                            <div className="card-heading"><span>Origin Document Store</span><span className="mono muted">{documents.length} documents</span></div>
+                            <div className="card-heading"><span>Origin Document Store</span><span className="mono muted">{documentMeta.total} documents · page {documentPage}/{Math.max(1, documentMeta.totalPages)}</span></div>
                             <div className="document-list">{documents.map((doc) => (
-                                <div className="document-row" key={doc.id}><div><div className="document-title"><span className="mono muted">#{doc.id}</span><span>{doc.title}</span></div><p>{doc.text}</p></div><button type="button" onClick={() => handleDeleteDocument(doc.id)}>Delete</button></div>
+                                <div className="document-row" key={doc.id}><div><div className="document-title"><span className="mono muted">#{doc.id}</span><span>{doc.title}</span></div><p>{doc.text}</p></div><button type="button" onClick={() => handleDeleteDocument(doc.id)} disabled={!adminToken}>Delete</button></div>
                             ))}</div>
+                            {documentMeta.totalPages > 1 && (
+                                <div className="pagination">
+                                    <button type="button" disabled={documentPage <= 1} onClick={() => setDocumentPage((value) => Math.max(1, value - 1))}>Previous</button>
+                                    <span className="mono">Page {documentPage} / {documentMeta.totalPages}</span>
+                                    <button type="button" disabled={documentPage >= documentMeta.totalPages} onClick={() => setDocumentPage((value) => Math.min(documentMeta.totalPages, value + 1))}>Next</button>
+                                </div>
+                            )}
                         </section>
                     </div>
                 )}
