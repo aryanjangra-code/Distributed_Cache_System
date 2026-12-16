@@ -417,3 +417,129 @@ test('failed persistence leaves in-memory documents unchanged', async () => {
         assert.equal(documentStore.size, beforeCount);
     });
 });
+
+test('healthz and CORS behavior are production-safe', async () => {
+    resetCorpus();
+    await withServer({
+        config: {
+            production: true,
+            corsOrigins: ['https://allowed.example'],
+            trustProxy: false,
+            searchRateLimit: 1000,
+            apiRateLimit: 1000,
+            adminAuthRateLimit: 10,
+            logQueries: false,
+            logLevel: 'error',
+            adminToken: ''
+        },
+        adminToken: 'test-secret',
+        corsOrigins: ['https://allowed.example']
+    }, async (baseUrl) => {
+        const health = await fetch(`${baseUrl}/healthz`);
+        assert.equal(health.status, 200);
+
+        const allowed = await fetch(`${baseUrl}/api/search?q=javascript`, {
+            headers: { Origin: 'https://allowed.example' }
+        });
+        assert.equal(allowed.status, 200);
+        assert.ok(allowed.headers.get('access-control-allow-origin'));
+
+        const blocked = await fetch(`${baseUrl}/api/search?q=javascript`, {
+            headers: { Origin: 'https://blocked.example' }
+        });
+        assert.equal(blocked.status, 403);
+        assert.equal(blocked.headers.get('access-control-allow-origin'), null);
+
+        const noOrigin = await fetch(`${baseUrl}/api/search?q=javascript`);
+        assert.equal(noOrigin.status, 200);
+
+        const preflight = await fetch(`${baseUrl}/api/cache`, {
+            method: 'OPTIONS',
+            headers: {
+                Origin: 'https://allowed.example',
+                'Access-Control-Request-Method': 'POST',
+                'Access-Control-Request-Headers': 'x-admin-token'
+            }
+        });
+        assert.equal(preflight.status, 204);
+    });
+});
+
+test('admin writes fail closed in production without a token', async () => {
+    resetCorpus();
+    await withServer({
+        adminToken: '',
+        corsOrigins: [],
+        config: {
+            production: true,
+            corsOrigins: [],
+            trustProxy: false,
+            searchRateLimit: 1000,
+            apiRateLimit: 1000,
+            adminAuthRateLimit: 10,
+            logQueries: false,
+            logLevel: 'error'
+        }
+    }, async (baseUrl) => {
+        const response = await fetch(`${baseUrl}/api/documents`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ title: 'Blocked', text: 'Blocked body' })
+        });
+        assert.equal(response.status, 403);
+    });
+});
+
+test('GET cache entries hide values while admin values are available', async () => {
+    resetCorpus();
+    await withServer({
+        adminToken: 'test-secret',
+        corsOrigins: []
+    }, async (baseUrl) => {
+        await fetch(`${baseUrl}/api/cache`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-admin-token': 'test-secret'
+            },
+            body: JSON.stringify({ key: 'secret-key', value: { hidden: true } })
+        });
+        const publicView = await (await fetch(`${baseUrl}/api/cache`)).json();
+        assert.equal(publicView.entries[0].value, undefined);
+        const adminView = await (await fetch(
+            `${baseUrl}/api/cache?values=1`,
+            { headers: { 'x-admin-token': 'test-secret' } }
+        )).json();
+        assert.equal(adminView.entries[0].value.hidden, true);
+    });
+});
+
+test('document list is paginated and search pagination handles capped and beyond-last pages', async () => {
+    resetCorpus();
+    await withServer({}, async (baseUrl, cache) => {
+        const pageTwo = await (await fetch(`${baseUrl}/api/documents?page=2&limit=25`)).json();
+        assert.equal(pageTwo.documents.length, 25);
+        assert.equal(pageTwo.page, 2);
+        assert.equal(pageTwo.total, 100);
+
+        const uncapped = await (await fetch(`${baseUrl}/api/search?q=javascript&limit=10`)).json();
+        assert.equal(uncapped.capped, false);
+
+        const pointers = Array.from({ length: 500 }, (_, index) => ({
+            id: index + 1,
+            score: 1,
+            matchedTerms: ['javascript']
+        }));
+        const uncappedEntry = (await cache.entries()).find((entry) =>
+            entry.key.includes(':javascript')
+        );
+        assert.ok(uncappedEntry);
+        await cache.set(uncappedEntry.key, { totalResults: 2934, pointers });
+        const capped = await (await fetch(`${baseUrl}/api/search?q=javascript&limit=10&page=60`)).json();
+        assert.equal(capped.totalResults, 2934);
+        assert.equal(capped.totalPages, 50);
+        assert.equal(capped.capped, true);
+        assert.equal(capped.pointerCap, 500);
+        assert.deepEqual(capped.results, []);
+    });
+});

@@ -10,6 +10,7 @@ const { HashRing, parseNodes } = require('../hash-ring');
 const { normalizeQuery } = require('../search');
 const { createCacheFromEnv, start } = require('../server');
 const { TcpCacheClient } = require('../tcp-cache-client');
+const { getCorpusFingerprint } = require('../engine');
 
 const NODE_SECRET = 'cluster-integration-secret';
 const silentLogger = { log() {}, error() {} };
@@ -103,6 +104,8 @@ test('gateway serves searches through three cache nodes and continues on origin 
         'CACHE_CONNECT_TIMEOUT_MS',
         'CACHE_VNODES',
         'CACHE_HEALTH_INTERVAL_MS',
+        'CACHE_HEALTH_FAIL_THRESHOLD',
+        'CACHE_HEALTH_RECOVER_THRESHOLD',
         'CACHE_TTL_MS',
         'CACHE_CAPACITY',
         'CACHE_MAX_BYTES',
@@ -123,6 +126,8 @@ test('gateway serves searches through three cache nodes and continues on origin 
         process.env.CACHE_CONNECT_TIMEOUT_MS = '300';
         process.env.CACHE_VNODES = '96';
         process.env.CACHE_HEALTH_INTERVAL_MS = '50';
+        process.env.CACHE_HEALTH_FAIL_THRESHOLD = '1';
+        process.env.CACHE_HEALTH_RECOVER_THRESHOLD = '1';
         process.env.CACHE_TTL_MS = '60000';
         delete process.env.MONGODB_URI;
 
@@ -130,13 +135,21 @@ test('gateway serves searches through three cache nodes and continues on origin 
         if (!gateway.listening) await once(gateway, 'listening');
         const baseUrl = `http://127.0.0.1:${gateway.address().port}`;
 
+        const readinessDeadline = Date.now() + 2000;
+        while (Date.now() < readinessDeadline) {
+            const readiness = await (await fetch(`${baseUrl}/api/stats`)).json();
+            if (readiness.cache?.perNode?.every((node) => node.online)) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        }
+
         const health = await (await fetch(`${baseUrl}/api/health`)).json();
         assert.equal(health.ok, true);
         assert.equal(health.cacheMode, 'cluster');
         assert.equal(health.cache.mode, 'cluster');
 
         const queries = ['javascript', 'react', 'node.js', 'c++', 'algorithms', 'design', 'easier'];
-        const keyFor = (query) => `search:v${1}:${normalizeQuery(query).join(' ')}`;
+        const keyFor = (query) =>
+            `search:v${1}:${getCorpusFingerprint()}:${normalizeQuery(query).join(' ')}`;
         const hashRing = new HashRing(parseNodes(process.env.NODES), { vnodes: 96 });
         const firstQuery = queries[0];
         const failedNodeId = hashRing.getNode(keyFor(firstQuery)).id;

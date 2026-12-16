@@ -196,6 +196,8 @@ test('RemoteCache removes failed nodes from the ring and restores recovered node
         nodes: nodeConfigs,
         timeoutMs: 300,
         healthCheckIntervalMs: 25,
+        healthFailThreshold: 1,
+        healthRecoverThreshold: 1,
         logger
     });
 
