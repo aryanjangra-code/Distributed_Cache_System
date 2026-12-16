@@ -1,7 +1,7 @@
 {
-  "name": "major",
+  "name": "distributed-cache-system",
   "version": "1.0.0",
-  "description": "starting date 25-08-2026",
+  "description": "Distributed cache and full-text search gateway with TCP cache nodes",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
@@ -9,7 +9,12 @@
     "demo": "node run-demo.js",
     "seed": "node scripts/seed-corpus.js",
     "benchmark": "node scripts/benchmark.js",
+    "seed:atlas": "node scripts/seed-atlas.js",
+    "start:prod": "node start-prod.js",
     "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20 <23"
   },
   "repository": {
     "type": "git",
