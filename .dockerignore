@@ -1,6 +1,12 @@
 node_modules
-frontend/node_modules
-frontend/dist
+frontend
+test
+tests
+report.md
+.github
+docs
+scripts
+corpus.seed.json
 .env
 .git
 .agents

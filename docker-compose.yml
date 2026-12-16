@@ -4,72 +4,105 @@ services:
       context: .
       dockerfile: Dockerfile.node
     environment:
+      NODE_ENV: production
       NODE_ID: node-a
       NODE_HOST: 0.0.0.0
       NODE_PORT: 7001
-      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      NODE_SECRET: ${NODE_SECRET:?set NODE_SECRET}
       CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
-      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-33554432}
+      NODE_OPTIONS: --max-old-space-size=96
+    restart: unless-stopped
     deploy:
       resources:
+        # 192 MB leaves headroom for Node, sockets and cache payloads.
         limits:
-          memory: 128M
-    ports:
-      - "7001:7001"
+          memory: 192M
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('node:net'),s=n.createConnection({host:'127.0.0.1',port:7001});s.once('connect',()=>{s.destroy();process.exit(0)});s.once('error',()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
   cache-b:
     build:
       context: .
       dockerfile: Dockerfile.node
     environment:
+      NODE_ENV: production
       NODE_ID: node-b
       NODE_HOST: 0.0.0.0
       NODE_PORT: 7002
-      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      NODE_SECRET: ${NODE_SECRET:?set NODE_SECRET}
       CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
-      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-33554432}
+      NODE_OPTIONS: --max-old-space-size=96
+    restart: unless-stopped
     deploy:
       resources:
         limits:
-          memory: 128M
-    ports:
-      - "7002:7002"
+          memory: 192M
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('node:net'),s=n.createConnection({host:'127.0.0.1',port:7002});s.once('connect',()=>{s.destroy();process.exit(0)});s.once('error',()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
   cache-c:
     build:
       context: .
       dockerfile: Dockerfile.node
     environment:
+      NODE_ENV: production
       NODE_ID: node-c
       NODE_HOST: 0.0.0.0
       NODE_PORT: 7003
-      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      NODE_SECRET: ${NODE_SECRET:?set NODE_SECRET}
       CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
-      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-33554432}
+      NODE_OPTIONS: --max-old-space-size=96
+    restart: unless-stopped
     deploy:
       resources:
         limits:
-          memory: 128M
-    ports:
-      - "7003:7003"
+          memory: 192M
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('node:net'),s=n.createConnection({host:'127.0.0.1',port:7003});s.once('connect',()=>{s.destroy();process.exit(0)});s.once('error',()=>process.exit(1))"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
 
   gateway:
     build:
       context: .
       dockerfile: Dockerfile
     environment:
+      NODE_ENV: production
       PORT: 3000
       CACHE_MODE: cluster
       NODES: node-a@cache-a:7001,node-b@cache-b:7002,node-c@cache-c:7003
-      NODE_SECRET: ${NODE_SECRET:-dev-secret}
-      CACHE_TTL_MS: ${CACHE_TTL_MS:-300000}
-      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
-      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      NODE_SECRET: ${NODE_SECRET:?set NODE_SECRET}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:?set ADMIN_TOKEN}
+      CORS_ORIGINS: ${CORS_ORIGINS:?set CORS_ORIGINS}
+      TRUST_PROXY: ${TRUST_PROXY:-false}
       MONGODB_URI: ${MONGODB_URI:-}
       MONGODB_DB: ${MONGODB_DB:-distributed_cache}
+      MONGODB_TIMEOUT_MS: ${MONGODB_TIMEOUT_MS:-10000}
+      SEARCH_RATE_LIMIT: ${SEARCH_RATE_LIMIT:-60}
+      API_RATE_LIMIT: ${API_RATE_LIMIT:-120}
+      ADMIN_AUTH_RATE_LIMIT: ${ADMIN_AUTH_RATE_LIMIT:-10}
+    restart: unless-stopped
+    deploy:
+      resources:
+        # 512 MB accommodates the gateway index and HTTP/runtime overhead.
+        limits:
+          memory: 512M
     ports:
-      - "3000:3000"
+      - "${GATEWAY_BIND:-127.0.0.1}:3000:3000"
     depends_on:
-      - cache-a
-      - cache-b
-      - cache-c
+      cache-a:
+        condition: service_healthy
+      cache-b:
+        condition: service_healthy
+      cache-c:
+        condition: service_healthy
