@@ -13,13 +13,17 @@ const {
     nextDocumentId,
     getIndexStats,
     getTermInfo,
-    documentStore
+    documentStore,
+    getCorpusFingerprint
 } = require('./engine');
 const { search, normalizeQuery } = require('./search');
 const LRUCache = require('./lru');
 const AsyncCache = require('./cache');
 const { createMongoDocumentStore } = require('./mongo-store');
 const RemoteCache = require('./remote-cache');
+const { readConfig } = require('./config');
+const { secretsMatch } = require('./secret');
+const { createLogger } = require('./logger');
 
 const MAX_QUERY_LENGTH = 200;
 const DEFAULT_PAGE = 1;
@@ -109,39 +113,84 @@ function buildApp(
     {
         searchRateLimit = 60,
         apiRateLimit = 120,
-        logger = console,
+        logger = null,
         documentRepository = null,
         cacheMode = cache.mode || 'local',
-        adminToken = process.env.ADMIN_TOKEN || '',
-        corsOrigins = process.env.CORS_ORIGINS || ''
+        config = null,
+        adminToken = undefined,
+        corsOrigins = undefined
     } = {}
 ) {
     const app = express();
-    const allowedOrigins = corsOrigins
-        .split(',')
-        .map((origin) => origin.trim())
-        .filter(Boolean);
-    app.use(cors(allowedOrigins.length
-        ? {
-            origin(origin, callback) {
-                if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
-                return callback(new Error('Origin is not allowed'));
-            }
-        }
-        : {}));
+    const runtimeConfig = config || readConfig(process.env);
+    const effectiveAdminToken = adminToken === undefined ? runtimeConfig.adminToken : adminToken;
+    const effectiveCorsOrigins = corsOrigins === undefined
+        ? runtimeConfig.corsOrigins
+        : (typeof corsOrigins === 'string'
+            ? corsOrigins.split(',').map((origin) => origin.trim()).filter(Boolean)
+            : corsOrigins);
+    const effectiveLogger = logger || createLogger({
+        level: runtimeConfig.logLevel,
+        logQueries: runtimeConfig.logQueries,
+        production: runtimeConfig.production
+    });
+
+    app.disable('x-powered-by');
+    app.set('trust proxy', runtimeConfig.trustProxy || false);
+    app.use((_req, res, next) => {
+        res.set('X-Content-Type-Options', 'nosniff');
+        res.set('X-Frame-Options', 'DENY');
+        res.set('Referrer-Policy', 'no-referrer');
+        next();
+    });
+
+    app.use((req, res, next) => {
+        const origin = req.get('origin');
+        if (!origin) return next();
+        if (effectiveCorsOrigins.includes(origin)) return next();
+        if (!runtimeConfig.production && effectiveCorsOrigins.length === 0) return next();
+        return res.status(403).json({ error: 'Origin not allowed' });
+    });
+    app.use(cors({
+        origin: effectiveCorsOrigins.length ? effectiveCorsOrigins : true,
+        methods: ['GET', 'POST', 'PATCH', 'DELETE', 'OPTIONS'],
+        allowedHeaders: ['Content-Type', 'x-admin-token']
+    }));
     app.use(express.json({ limit: '1mb' }));
+    const isValidAdminToken = (req) =>
+        typeof effectiveAdminToken === 'string' &&
+        effectiveAdminToken.length > 0 &&
+        secretsMatch(req.get('x-admin-token'), effectiveAdminToken);
+
+    const adminLimiter = rateLimit({
+        windowMs: 60 * 1000,
+        limit: runtimeConfig.adminAuthRateLimit,
+        standardHeaders: true,
+        legacyHeaders: false,
+        skipSuccessfulRequests: true,
+        message: { error: 'Too many failed admin attempts. Please try again later.' }
+    });
 
     const requireAdmin = (req, res, next) => {
-        if (!adminToken) return next();
-        if (req.get('x-admin-token') === adminToken) return next();
-        return res.status(401).json({ error: 'Admin authentication required' });
+        if (runtimeConfig.production && !effectiveAdminToken) {
+            return res.status(403).json({ error: 'Admin access is disabled' });
+        }
+        if (!effectiveAdminToken) return next();
+        if (isValidAdminToken(req)) return next();
+        return res.status(401).json({ error: 'Unauthorized' });
+    };
+    let documentMutationTail = Promise.resolve();
+    const withDocumentMutationLock = (operation) => {
+        const result = documentMutationTail.then(operation, operation);
+        documentMutationTail = result.catch(() => {});
+        return result;
     };
 
     const startedAt = Date.now();
 
     const searchLimiter = rateLimit({
         windowMs: 60 * 1000,
-        limit: searchRateLimit,
+        limit: runtimeConfig.searchRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
         message: { error: 'Too many requests. Please try again later.' }
@@ -149,7 +198,7 @@ function buildApp(
 
     const apiLimiter = rateLimit({
         windowMs: 60 * 1000,
-        limit: apiRateLimit,
+        limit: runtimeConfig.apiRateLimit,
         standardHeaders: true,
         legacyHeaders: false,
         message: { error: 'Too many requests. Please try again later.' }
@@ -169,6 +218,8 @@ function buildApp(
                 page,
                 totalPages: 0,
                 limit,
+                capped: false,
+                pointerCap: MAX_CACHED_RESULT_POINTERS,
                 results: [],
                 meta: {
                     cache: cacheStatus,
@@ -197,7 +248,7 @@ function buildApp(
             return emptyResponse();
         }
 
-        const cacheKey = `search:v${cacheCorpusVersion}:${tokens.join(' ')}`;
+        const cacheKey = `search:v${cacheCorpusVersion}:${getCorpusFingerprint()}:${tokens.join(' ')}`;
         const owner = typeof cache.ownerOf === 'function' ? cache.ownerOf(cacheKey) : null;
         let ranked;
         let totalResults;
@@ -232,19 +283,27 @@ function buildApp(
         const startIndex = (page - 1) * limit;
         const pagePointers = ranked.slice(startIndex, startIndex + limit);
         const results = hydratePointers(pagePointers);
+        const capped = totalResults > MAX_CACHED_RESULT_POINTERS;
+        const paginatedResults = Math.min(totalResults, MAX_CACHED_RESULT_POINTERS);
+        const totalPages = Math.ceil(paginatedResults / limit);
         const latencyMs = roundMs(performance.now() - started);
-
-        logger.log(
-            `Cache ${status.toUpperCase()} route=${owner?.id || 'local'}: ` +
-            `${JSON.stringify(cacheKey)} (${latencyMs}ms)`
+        effectiveLogger.log(
+            `Cache ${status.toUpperCase()} route=${owner?.id || 'local'}`
         );
+        if (typeof effectiveLogger.logQuery === 'function') {
+            effectiveLogger.logQuery(cacheKey);
+        } else {
+            effectiveLogger.log(`Cache ${status.toUpperCase()} route=${owner?.id || 'local'}: ${cacheKey}`);
+        }
 
         res.set('X-Cache', status.toUpperCase());
         return res.json({
             totalResults,
             page,
-            totalPages: Math.ceil(ranked.length / limit),
+            totalPages,
             limit,
+            capped,
+            pointerCap: MAX_CACHED_RESULT_POINTERS,
             results,
             meta: {
                 cache: status.toUpperCase(),
@@ -257,9 +316,18 @@ function buildApp(
         });
     });
 
+    app.get('/healthz', (_req, res) => {
+        res.status(200).json({ ok: true });
+    });
+
     // Health check
-    app.get('/api/health', async (_req, res) => {
-        const cacheStats = await cache.stats();
+    app.get('/api/health', apiLimiter, async (_req, res) => {
+        const healthSnapshot = typeof cache.healthSnapshot === 'function'
+            ? await cache.healthSnapshot()
+            : null;
+        const cacheStats = cacheMode === 'cluster'
+            ? {}
+            : await cache.stats();
         res.json({
             ok: true,
             uptimeSeconds: Math.round((Date.now() - startedAt) / 1000),
@@ -267,9 +335,10 @@ function buildApp(
             storage: documentRepository ? 'mongodb' : 'local',
             cacheMode,
             cache: {
-                size: cacheStats.size,
-                capacity: cacheStats.capacity,
-                mode: cacheMode
+                size: cacheStats.size ?? 0,
+                capacity: cacheStats.capacity ?? 0,
+                mode: cacheMode,
+                nodes: Array.isArray(healthSnapshot) ? healthSnapshot : undefined
             }
         });
     });
@@ -287,12 +356,19 @@ function buildApp(
     });
 
     // Cache inspector & controls
-    app.get('/api/cache', apiLimiter, async (_req, res) => {
+    app.get('/api/cache', apiLimiter, async (req, res) => {
         const [stats, entries] = await Promise.all([cache.stats(), cache.entries()]);
-        res.json({ stats, entries });
+        const canViewValues = req.query.values === '1' && isValidAdminToken(req);
+        const safeEntries = canViewValues
+            ? entries
+            : entries.map((entry) => {
+                const { value, ...safe } = entry;
+                return safe;
+            });
+        res.json({ stats, entries: safeEntries });
     });
 
-    app.post('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
+    app.post('/api/cache', apiLimiter, adminLimiter, requireAdmin, async (req, res) => {
         const { key, value, ttlMs } = req.body ?? {};
         if (typeof key !== 'string' || !key.trim()) {
             return res.status(400).json({ error: 'key must be a non-empty string' });
@@ -344,7 +420,7 @@ function buildApp(
         });
     });
 
-    app.patch('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
+    app.patch('/api/cache', apiLimiter, adminLimiter, requireAdmin, async (req, res) => {
         const { capacity, defaultTtlMs, purgeExpired, resetStats } = req.body ?? {};
         let resized = { evicted: [], expiredKeys: [] };
 
@@ -355,6 +431,12 @@ function buildApp(
                     .json({ error: 'capacity must be an integer between 1 and 100000' });
             }
             resized = await cache.resize(capacity);
+            if (resized.error) {
+                return res.status(502).json({
+                    error: 'All cache nodes failed',
+                    failedNodes: resized.failedNodes || []
+                });
+            }
         }
 
         if (defaultTtlMs !== undefined) {
@@ -380,11 +462,13 @@ function buildApp(
             purged,
             evicted: resized.evicted,
             expiredKeys: resized.expiredKeys,
+            perNode: resized.perNode || null,
+            failedNodes: resized.failedNodes || [],
             stats: await cache.stats()
         });
     });
 
-    app.delete('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
+    app.delete('/api/cache', apiLimiter, adminLimiter, requireAdmin, async (req, res) => {
         const key = req.query.key;
         if (typeof key === 'string' && key.length > 0) {
             const deleted = await cache.delete(key);
@@ -397,17 +481,29 @@ function buildApp(
     // Document corpus & inverted index management (write-through cache invalidation)
     app.get('/api/documents', apiLimiter, (req, res) => {
         const term = typeof req.query.term === 'string' ? req.query.term.trim() : '';
-        const documents = Array.from(documentStore.values()).sort((a, b) =>
+        const page = parsePositiveInt(req.query.page, 1, 100000);
+        const limit = parsePositiveInt(req.query.limit, 25, 100);
+        const allDocuments = Array.from(documentStore.values()).sort((a, b) =>
             a.id < b.id ? 1 : a.id > b.id ? -1 : 0
         );
+        const filtered = term
+            ? allDocuments.filter((document) =>
+                `${document.title} ${document.text}`.toLowerCase().includes(term.toLowerCase())
+            )
+            : allDocuments;
+        const startIndex = (page - 1) * limit;
+        const documents = filtered.slice(startIndex, startIndex + limit);
         return res.json({
             stats: getIndexStats(),
             documents,
+            total: filtered.length,
+            page,
+            totalPages: Math.ceil(filtered.length / limit),
             termDetail: term ? getTermInfo(term) : null
         });
     });
 
-    app.post('/api/documents', apiLimiter, requireAdmin, async (req, res) => {
+    app.post('/api/documents', apiLimiter, adminLimiter, requireAdmin, async (req, res) => {
         const { title, text } = req.body ?? {};
         const cleanTitle = typeof title === 'string' ? title.trim() : '';
         const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -419,41 +515,105 @@ function buildApp(
             return res.status(400).json({ error: 'text must be 1-5000 characters' });
         }
 
-        const doc = { id: nextDocumentId(), title: cleanTitle, text: cleanText };
-        if (documentRepository) {
-            await documentRepository.insert(doc);
+        try {
+            return await withDocumentMutationLock(async () => {
+                let id = nextDocumentId();
+                if (documentRepository) {
+                    if (typeof documentRepository.allocateDocumentId === 'function') {
+                        id = await documentRepository.allocateDocumentId();
+                    } else {
+                        const existing = Array.from(documentStore.keys());
+                        id = existing.reduce((max, candidate) =>
+                            typeof candidate === 'number' && Number.isInteger(candidate)
+                                ? Math.max(max, candidate)
+                                : max,
+                        0) + 1;
+                    }
+                }
+                const doc = { id, title: cleanTitle, text: cleanText };
+                if (documentRepository) {
+                    try {
+                        await documentRepository.insert(doc);
+                    } catch (error) {
+                        if (error?.code === 11000) {
+                            return res.status(409).json({ error: 'Duplicate document ID' });
+                        }
+                        throw error;
+                    }
+                }
+                indexDocument(doc);
+                cacheCorpusVersion += 1;
+                if (documentRepository) {
+                    try {
+                        if (typeof documentRepository.bumpCacheCorpusVersion === 'function') {
+                            cacheCorpusVersion = await documentRepository.bumpCacheCorpusVersion();
+                        } else if (typeof documentRepository.saveCacheCorpusVersion === 'function') {
+                            await documentRepository.saveCacheCorpusVersion(cacheCorpusVersion);
+                        }
+                    } catch (error) {
+                        effectiveLogger.warn('Could not persist cache corpus version');
+                    }
+                }
+                let invalidatedEntries = 0;
+                try {
+                    invalidatedEntries = await cache.clear();
+                } catch (error) {
+                    effectiveLogger.warn('Could not clear cache after document mutation');
+                }
+                return res.status(201).json({
+                    document: doc,
+                    stats: getIndexStats(),
+                    invalidatedEntries
+                });
+            });
+        } catch (error) {
+            effectiveLogger.error('Document insert failed');
+            return res.status(500).json({ error: 'Document write failed' });
         }
-        await bumpCacheCorpusVersion(documentRepository);
-        indexDocument(doc);
-        const invalidatedEntries = await cache.clear();
-
-        return res.status(201).json({
-            document: doc,
-            stats: getIndexStats(),
-            invalidatedEntries
-        });
     });
 
-    app.delete('/api/documents/:id', apiLimiter, requireAdmin, async (req, res) => {
+    app.delete('/api/documents/:id', apiLimiter, adminLimiter, requireAdmin, async (req, res) => {
         const rawId = req.params.id;
         const parsedId = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
         const targetId = documentStore.has(parsedId) ? parsedId : rawId;
 
-        if (!documentStore.has(targetId)) {
-            return res.status(404).json({ error: `Document ${rawId} not found` });
-        }
-
-        if (documentRepository && !(await documentRepository.delete(targetId))) {
-            return res.status(404).json({ error: `Document ${rawId} not found` });
-        }
-        await bumpCacheCorpusVersion(documentRepository);
-        removeDocument(targetId);
-        const invalidatedEntries = await cache.clear();
-        return res.json({
-            ok: true,
-            removedId: targetId,
-            stats: getIndexStats(),
-            invalidatedEntries
+        return withDocumentMutationLock(async () => {
+            if (!documentStore.has(targetId)) {
+                return res.status(404).json({ error: `Document ${rawId} not found` });
+            }
+            try {
+                if (documentRepository && !(await documentRepository.delete(targetId))) {
+                    return res.status(404).json({ error: `Document ${rawId} not found` });
+                }
+            } catch (error) {
+                effectiveLogger.error('Document delete failed');
+                return res.status(500).json({ error: 'Document write failed' });
+            }
+            removeDocument(targetId);
+            cacheCorpusVersion += 1;
+            if (documentRepository) {
+                try {
+                    if (typeof documentRepository.bumpCacheCorpusVersion === 'function') {
+                        cacheCorpusVersion = await documentRepository.bumpCacheCorpusVersion();
+                    } else if (typeof documentRepository.saveCacheCorpusVersion === 'function') {
+                        await documentRepository.saveCacheCorpusVersion(cacheCorpusVersion);
+                    }
+                } catch (error) {
+                    effectiveLogger.warn('Could not persist cache corpus version');
+                }
+            }
+            let invalidatedEntries = 0;
+            try {
+                invalidatedEntries = await cache.clear();
+            } catch (error) {
+                effectiveLogger.warn('Could not clear cache after document mutation');
+            }
+            return res.json({
+                ok: true,
+                removedId: targetId,
+                stats: getIndexStats(),
+                invalidatedEntries
+            });
         });
     });
 
@@ -467,7 +627,7 @@ function buildApp(
         if (err && err.type === 'entity.parse.failed') {
             return res.status(400).json({ error: 'Invalid JSON request body' });
         }
-        logger.error('Unhandled error:', err);
+        effectiveLogger.error('Unhandled request error');
         if (res.headersSent) return next(err);
         return res.status(500).json({ error: 'Internal server error' });
     });
@@ -488,54 +648,30 @@ function readIntEnv(name, fallback, { min, max }, env = process.env) {
 }
 
 function createCacheFromEnv(env = process.env, logger = console) {
-    const mode = (env.CACHE_MODE || 'local').trim().toLowerCase();
-    if (mode !== 'local' && mode !== 'cluster') {
-        throw new Error(`CACHE_MODE must be "local" or "cluster", got "${env.CACHE_MODE}"`);
-    }
-
-    const ttlMs = readIntEnv('CACHE_TTL_MS', null, { min: 1, max: 2147483647 }, env);
+    const runtimeConfig = readConfig(env);
+    const mode = runtimeConfig.cacheMode;
+    const ttlMs = runtimeConfig.cacheTtlMs;
     if (mode === 'local') {
-        const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: 100000 }, env);
-        const maxBytes = readIntEnv(
-            'CACHE_MAX_BYTES',
-            16 * 1024 * 1024,
-            { min: 1, max: 2147483647 },
-            env
-        );
+        const capacity = runtimeConfig.cacheCapacity;
+        const maxBytes = runtimeConfig.cacheMaxBytes;
         const cache = new AsyncCache(new LRUCache(capacity, { ttlMs, maxBytes }));
         cache.mode = mode;
         return cache;
     }
 
-    if (!env.NODES || !env.NODES.trim()) {
+    if (!runtimeConfig.nodes.trim()) {
         throw new Error('NODES is required when CACHE_MODE=cluster');
     }
-    const timeoutMs = readIntEnv(
-        'CACHE_NODE_TIMEOUT_MS',
-        200,
-        { min: 1, max: 2147483647 },
-        env
-    );
-    const connectTimeoutMs = readIntEnv(
-        'CACHE_CONNECT_TIMEOUT_MS',
-        timeoutMs,
-        { min: 1, max: 2147483647 },
-        env
-    );
-    const vnodes = readIntEnv('CACHE_VNODES', 150, { min: 1, max: 100000 }, env);
-    const healthCheckIntervalMs = readIntEnv(
-        'CACHE_HEALTH_INTERVAL_MS',
-        1000,
-        { min: 1, max: 2147483647 },
-        env
-    );
     const cache = new RemoteCache({
-        nodes: env.NODES,
-        secret: env.NODE_SECRET || '',
-        timeoutMs,
-        connectTimeoutMs,
-        vnodes,
-        healthCheckIntervalMs,
+        nodes: runtimeConfig.nodes,
+        secret: runtimeConfig.nodeSecret,
+        timeoutMs: runtimeConfig.timeoutMs,
+        connectTimeoutMs: runtimeConfig.connectTimeoutMs,
+        vnodes: runtimeConfig.vnodes,
+        healthCheckIntervalMs: runtimeConfig.healthIntervalMs,
+        healthTimeoutMs: runtimeConfig.healthTimeoutMs,
+        healthFailThreshold: runtimeConfig.healthFailThreshold,
+        healthRecoverThreshold: runtimeConfig.healthRecoverThreshold,
         defaultTtlMs: ttlMs,
         logger
     });
@@ -549,18 +685,34 @@ async function start() {
     let corpusPath;
     let corpus;
     let documentRepository;
+    let runtimeConfig;
+    let startupLogger;
 
     try {
-        port = readIntEnv('PORT', 3000, { min: 1, max: 65535 });
-        corpusPath = process.env.CORPUS_PATH || path.join(__dirname, 'corpus.json');
+        runtimeConfig = readConfig(process.env);
+        startupLogger = createLogger({
+            level: runtimeConfig.logLevel,
+            logQueries: runtimeConfig.logQueries,
+            production: runtimeConfig.production
+        });
+        port = runtimeConfig.port;
+        corpusPath = runtimeConfig.corpusPath;
+        for (const warning of runtimeConfig.warnings) {
+            startupLogger.warn(warning);
+        }
 
-        if (process.env.MONGODB_URI) {
+        if (runtimeConfig.mongodbUri) {
             documentRepository = await createMongoDocumentStore({
-                uri: process.env.MONGODB_URI,
-                dbName: process.env.MONGODB_DB || 'distributed_cache'
+                uri: runtimeConfig.mongodbUri,
+                dbName: runtimeConfig.mongodbDb,
+                serverSelectionTimeoutMS: runtimeConfig.mongoTimeoutMs,
+                connectTimeoutMS: runtimeConfig.mongoTimeoutMs
             });
             if (typeof documentRepository.loadCacheCorpusVersion === 'function') {
                 cacheCorpusVersion = await documentRepository.loadCacheCorpusVersion();
+            }
+            if (typeof documentRepository.initializeIdCounter === 'function') {
+                await documentRepository.initializeIdCounter();
             }
         }
 
@@ -573,15 +725,19 @@ async function start() {
         throw new Error(`Startup failed: ${error.message}`, { cause: error });
     }
 
-    console.log('Database size:', documentStore.size);
-    console.log(
+    startupLogger.log(`Database size: ${documentStore.size}`);
+    startupLogger.log(
         `Successfully indexed ${corpus.length} documents from ` +
         `${documentRepository ? 'MongoDB Atlas' : corpusPath}.`
     );
 
-    const app = buildApp(cache, { documentRepository, cacheMode: cache.mode });
+    const app = buildApp(cache, {
+        documentRepository,
+        cacheMode: cache.mode,
+        config: runtimeConfig
+    });
     const server = app.listen(port, () =>
-        console.log(`Search API Gateway running on port ${port}`)
+        startupLogger.log(`Search API Gateway running on port ${port}`)
     );
 
     let cleanupPromise;
@@ -595,36 +751,47 @@ async function start() {
         return cleanupPromise;
     };
 
+    let shuttingDown = false;
+    let forcedShutdown = false;
     const shutdown = (signal) => {
-        console.log(`Search API Gateway shutting down (${signal})...`);
-        if (!server.listening) {
-            cleanup().catch((error) =>
-                console.error('Could not close gateway resources:', error.message)
-            );
-            return;
+        if (shuttingDown) {
+            forcedShutdown = true;
+            if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+            process.exit(1);
         }
+        shuttingDown = true;
+        startupLogger.log(`Gateway shutting down (${signal})`);
+        if (typeof server.closeIdleConnections === 'function') server.closeIdleConnections();
+        const timeout = setTimeout(() => {
+            forcedShutdown = true;
+            if (typeof server.closeAllConnections === 'function') server.closeAllConnections();
+        }, runtimeConfig.shutdownTimeoutMs);
+        timeout.unref();
         server.close((error) => {
+            clearTimeout(timeout);
             if (error) {
-                console.error('Could not close HTTP server:', error.message);
-                process.exitCode = 1;
+                forcedShutdown = true;
             }
+            cleanup().finally(() => {
+                process.exitCode = forcedShutdown ? 1 : 0;
+            });
         });
     };
 
     server.on('error', (error) => {
-        console.error(`Could not listen on port ${port}:`, error.message);
+        startupLogger.error(`Could not listen on port ${port}`);
         process.exitCode = 1;
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
         cleanup().catch((closeError) =>
-            console.error('Could not close gateway resources:', closeError.message)
+            startupLogger.error('Could not close gateway resources')
         );
     });
     server.on('close', () => {
         process.removeListener('SIGINT', onSigint);
         process.removeListener('SIGTERM', onSigterm);
         cleanup().catch((error) =>
-            console.error('Could not close gateway resources:', error.message)
+            startupLogger.error('Could not close gateway resources')
         );
     });
     const onSigint = () => shutdown('SIGINT');
@@ -636,7 +803,8 @@ async function start() {
 
 if (require.main === module) {
     start().catch((error) => {
-        console.error(error.message);
+        const startupLogger = createLogger({ production: process.env.NODE_ENV === 'production' });
+        startupLogger.error(error.message);
         process.exitCode = 1;
     });
 }
