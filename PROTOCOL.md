@@ -325,3 +325,48 @@ Node -> Client: {"id":5,"ok":true,"hit":false}\n
 Client -> Node: {"id":6,"cmd":"BADCMD"}\n
 Node -> Client: {"id":6,"ok":false,"error":{"code":"UNKNOWN_COMMAND","message":"Unknown command: BADCMD"}}\n
 ```
+
+## 8. Connection Safety Limits
+
+Cache nodes enforce the following safety limits:
+
+| Limit | Default |
+| --- | --- |
+| `MAX_CONNECTIONS` | 64 concurrent sockets |
+| `AUTH_TIMEOUT_MS` | 5000 ms |
+| `IDLE_TIMEOUT_MS` | 60000 ms |
+| `MAX_AUTH_FAILURES` | 5 failures on one connection |
+
+A connection without a successful AUTH response after `AUTH_TIMEOUT_MS` is destroyed. An idle authenticated or unauthenticated connection is destroyed after `IDLE_TIMEOUT_MS`. A connection that exceeds the failed-AUTH limit is destroyed.
+
+## 9. Additive Maintenance Commands
+
+These commands are additive; old nodes may answer `UNKNOWN_COMMAND`, and gateways must tolerate that response.
+
+### 9.1 `PURGE_EXPIRED`
+
+Request:
+
+```json
+{"id":12,"cmd":"PURGE_EXPIRED"}
+```
+
+Response:
+
+```json
+{"id":12,"ok":true,"removed":3}
+```
+
+### 9.2 `RESET_STATS`
+
+Request:
+
+```json
+{"id":13,"cmd":"RESET_STATS"}
+```
+
+Response:
+
+```json
+{"id":13,"ok":true}
+```

@@ -1,289 +1,257 @@
-# Distributed Cache System - Project Report
+# Distributed Cache System - Final Implementation Report
 
-## 1. Project Summary
+## 1. Per-Task Status
 
-The Distributed Cache System is a Node.js and Express search platform that combines an in-memory full-text search engine with a distributed, shared-nothing cache. It uses:
-
-- A doubly linked list and hash map based LRU cache.
-- A gateway that normalizes search queries and routes cache operations through a consistent hash ring.
-- Raw TCP cache nodes using an authenticated NDJSON protocol.
-- Optional MongoDB Atlas persistence for the document corpus.
-- A React and Vite dashboard for search, routing, cache, node, and document operations.
-
-The project is designed for local development, a three-node cluster demo, Docker deployment, and optional managed MongoDB persistence.
-
-## 2. Repository Structure
-
-| Path | Responsibility |
-| --- | --- |
-| `server.js` | Express gateway, search API, corpus management, cache configuration, and startup/shutdown. |
-| `engine.js` | Inverted index and document store. |
-| `search.js` | Query normalization, TF-IDF scoring, title boost, and ranked pointer generation. |
-| `processor.js` | Tokenization and stop-word processing. |
-| `lru.js` | Doubly linked list/hash map LRU implementation, TTL, byte limits, and statistics. |
-| `cache.js` | Async cache facade and single-flight cache miss coalescing. |
-| `hash-ring.js` | Consistent-hash ring and virtual-node placement. |
-| `remote-cache.js` | Gateway-to-node routing, health checks, fallback, and node recovery. |
-| `tcp-cache-client.js` | Multiplexed TCP client used by the gateway. |
-| `cache-node.js` | Shared-nothing TCP cache node and command implementation. |
-| `mongo-store.js` | MongoDB loading, document mutations, and cache corpus version persistence. |
-| `PROTOCOL.md` | Finalized TCP wire protocol specification. |
-| `frontend/` | React dashboard and Vite build. |
-| `test/` | Node test suite for cache data structures, HTTP APIs, cluster behavior, and TCP protocol. |
-| `scripts/seed-corpus.js` | Generates 20k–25k-style synthetic corpus files. |
-| `scripts/benchmark.js` | Runs repeated HTTP search requests and reports latency percentiles. |
-| `docker-compose.yml` | Three-node cache cluster and gateway deployment. |
-
-## 3. Implemented Features
-
-### Search and Cache
-
-- Text tokenization, stop-word removal, de-duplicated normalized query tokens, and word-order-independent cache keys.
-- Inverted index and smoothed TF-IDF ranking with title boosting.
-- LRU entry count and byte-size limits.
-- TTL expiration, lazy eviction, and background sweeping.
-- Single-flight request coalescing for concurrent misses.
-- Pagination after ranked result caching.
-- Cache status headers and routing metadata.
-- `X-Cache` values for MISS, HIT, COALESCED, and BYPASS behavior.
-
-### Distributed Cache
-
-- Consistent-hash virtual-node ring.
-- Shared-nothing TCP cache nodes.
-- Persistent, multiplexed TCP connections.
-- Authentication with a shared node secret.
-- Request and response line limits.
-- Node health detection and automatic ring removal/recovery.
-- Gateway origin fallback when nodes are unavailable.
-- Graceful cache-node and gateway shutdown.
-
-### Search Payload Optimization
-
-The gateway caches a compact object containing:
-
-- `totalResults`: the complete number of ranked matches.
-- `pointers`: at most 500 lightweight result pointers.
-
-Pointer payloads contain document ID, score, and matched terms. Full document title and text are hydrated from the gateway in-memory document store only for the requested page.
-
-### Cache Corpus Versioning
-
-Search keys use the form:
-
-```text
-search:v<N>:<sorted normalized tokens>
-```
-
-The corpus version starts at 1 and increments after document add or delete operations. MongoDB persists the version in the `metadata` collection under `cache-corpus-version`. When MongoDB is used, this ensures a restarted gateway resumes the same key-generation version. Document mutations still clear the cache; versioned keys prevent stale entries from being reused when corpus data changes.
-
-### MongoDB Persistence
-
-- MongoDB startup loads only the `documents` collection.
-- An empty collection is accepted and does not fall back to the local JSON corpus.
-- Insert and delete mutations write through MongoDB before updating the in-memory index.
-- Persistence failures leave the in-memory index unchanged.
-- MongoDB `_id` or explicit `id` values are mapped into document IDs.
-
-### HTTP API
-
-Primary endpoints include:
-
-- `GET /api/search`
-- `GET /api/health`
-- `GET /api/stats`
-- `GET /api/cache`
-- `POST /api/cache`
-- `PATCH /api/cache`
-- `DELETE /api/cache`
-- `GET /api/documents`
-- `POST /api/documents`
-- `DELETE /api/documents/:id`
-
-### Security Controls
-
-- Set `ADMIN_TOKEN` to require `x-admin-token` for all mutating cache and document endpoints.
-- Set `CORS_ORIGINS` to a comma-separated allowlist of browser origins.
-- Existing no-token/no-allowlist behavior remains available for local development.
-- Cache node communication uses `NODE_SECRET` for socket authentication.
-
-## 4. React Dashboard
-
-The dashboard provides:
-
-- Search execution and debounce behavior.
-- Cache HIT/MISS/BYPASS and latency reporting.
-- Consistent-ring routing trace.
-- Live gateway and cache-node statistics.
-- Cache entry inspection and manual cache operations.
-- Document listing, creation, and deletion.
-- Light and dark themes.
-
-## 5. Configuration
-
-### Gateway
-
-| Variable | Default | Purpose |
+| Task | Status | Notes |
 | --- | --- | --- |
-| `PORT` | `3000` | HTTP gateway port. |
-| `CACHE_MODE` | `local` | `local` or `cluster`. |
-| `CACHE_CAPACITY` | `50` | Local LRU capacity. |
-| `CACHE_MAX_BYTES` | `16 MB` | Local LRU byte limit. |
-| `CACHE_TTL_MS` | no expiry | Default cache entry TTL. |
-| `NODES` | required in cluster mode | Comma-separated node definitions. |
-| `NODE_SECRET` | empty | Shared TCP node authentication secret. |
-| `CACHE_NODE_TIMEOUT_MS` | `200` | Cache request timeout. |
-| `CACHE_CONNECT_TIMEOUT_MS` | request timeout | TCP connection timeout. |
-| `CACHE_HEALTH_INTERVAL_MS` | `1000` | Node health-check interval. |
-| `CACHE_VNODES` | `150` | Virtual ring positions per node. |
-| `ADMIN_TOKEN` | empty | Protects mutating endpoints. |
-| `CORS_ORIGINS` | empty/unrestricted | Comma-separated CORS allowlist. |
-| `MONGODB_URI` | empty | MongoDB connection URI. |
-| `MONGODB_DB` | `distributed_cache` | MongoDB database name. |
-| `CORPUS_PATH` | `corpus.json` | Local corpus path. |
+| 1 Central configuration | Done | Added `config.js` for gateway/node variables and strict production validation. |
+| 2 Admin authentication | Done | Constant-time token comparison, 401/403 behavior, failed-attempt limiter and value visibility controls. |
+| 3 CORS and proxy limits | Done | Origin allowlist 403 behavior, preflight, proxy parsing and manual security headers. |
+| 4 Health endpoints | Done | Added `/healthz` and cached cluster health snapshots. |
+| 5 Pagination | Done | Correct capped total pages, capped metadata and beyond-last-page empty results. |
+| 6 Mutation correctness | Done | In-process mutation serialization, Mongo ID allocation, best-effort cache clear/version persistence and fingerprint. |
+| 7 Atlas seeding | Done | Added `scripts/seed-atlas.js` and `npm run seed:atlas`; live Atlas execution was not credentialed. |
+| 8 Node/health hardening | Done | Connection limits, auth/idle deadlines, auth-failure cap and health thresholds implemented. |
+| 9 Cluster feature parity | Done | Additive `PURGE_EXPIRED`/`RESET_STATS`, best-effort resize and resize reapplication on recovery. |
+| 10 Graceful shutdown | Done | Added timeout/idle/all-connections shutdown behavior to the gateway. |
+| 11 Unicode tokenizer | Done | NFKC, Unicode letter/mark/number support, and technical token punctuation preserved. |
+| 12 Logging | Done | Added secret redaction, JSON production logging and cache-key-hash query logging. |
+| 13 Benchmark rewrite | Done | COLD/WARM concurrent phases, percentile/status/cache aggregation and invalid-run exit behavior. |
+| 14 Frontend | Done | Admin unlock, paginated documents, visible read-only controls, polling backoff and API URL build validation. |
+| 15 Docker/launcher | Partial | Dockerfiles, Compose and `start-prod.js` are implemented; Docker Compose execution was not run because Docker was unavailable. |
+| 16 Repository/CI | Done | Package metadata, engines, scripts and GitHub Actions CI added. |
+| 17 Documentation | Done | README, report and protocol updated. |
 
-### Cache Nodes
+## 2. Files Created
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `NODE_ID` | `node-1` | Cache node identity. |
-| `NODE_HOST` | `127.0.0.1` | TCP bind address. |
-| `NODE_PORT` | `7001` | TCP listen port. |
-| `NODE_SECRET` | empty | Authentication secret. |
-| `CACHE_CAPACITY` | `50` | Entry capacity. |
-| `CACHE_MAX_BYTES` | `16 MB` | Byte limit. |
-| `CACHE_TTL_MS` | no expiry | Default entry TTL. |
-| `SWEEP_INTERVAL_MS` | `10000` | Expiration sweep interval. |
+- `config.js`
+- `secret.js`
+- `logger.js`
+- `start-prod.js`
+- `scripts/seed-atlas.js`
+- `.env.example`
+- `frontend/.env.example`
+- `.github/workflows/ci.yml`
+- `test/hardening.test.js`
 
-## 6. Running the Project
+## 3. Files Changed
 
-Install dependencies:
+- `server.js`
+- `cache-node.js`
+- `remote-cache.js`
+- `tcp-cache-client.js`
+- `engine.js`
+- `processor.js`
+- `mongo-store.js`
+- `cache.js`
+- `run-demo.js` was reviewed and left compatible
+- `frontend/src/App.jsx`
+- `frontend/vite.config.js`
+- `package.json`
+- `package-lock.json`
+- `Dockerfile`
+- `Dockerfile.node`
+- `docker-compose.yml`
+- `.dockerignore`
+- `PROTOCOL.md`
+- `README.md`
+- `report.md`
+- `scripts/benchmark.js`
+- `test/gateway-cluster.test.js`
+- `test/remote-cache.test.js`
+- `test/single-node.test.js`
 
-```bash
-npm install
-npm --prefix frontend install
+No files were deleted.
+
+## 4. Environment Variables
+
+Placeholders from `.env.example`:
+
+```env
+PORT=3000
+NODE_ENV=development
+CACHE_MODE=cluster
+CACHE_CAPACITY=50
+CACHE_MAX_BYTES=16777216
+CACHE_TTL_MS=
+NODES=node-a@127.0.0.1:7001,node-b@127.0.0.1:7002,node-c@127.0.0.1:7003
+NODE_SECRET=replace-with-24-character-secret
+ADMIN_TOKEN=replace-with-admin-secret
+CORS_ORIGINS=http://localhost:5173
+TRUST_PROXY=false
+MONGODB_URI=
+MONGODB_DB=distributed_cache
+MONGODB_TIMEOUT_MS=10000
+CORPUS_PATH=./corpus.json
+SEARCH_RATE_LIMIT=60
+API_RATE_LIMIT=120
+ADMIN_AUTH_RATE_LIMIT=10
+LOG_QUERIES=false
+LOG_LEVEL=info
+SHUTDOWN_TIMEOUT_MS=10000
+CACHE_NODE_TIMEOUT_MS=200
+CACHE_CONNECT_TIMEOUT_MS=200
+CACHE_HEALTH_INTERVAL_MS=1000
+CACHE_HEALTH_TIMEOUT_MS=500
+CACHE_HEALTH_FAIL_THRESHOLD=3
+CACHE_HEALTH_RECOVER_THRESHOLD=2
+CACHE_VNODES=150
+NODE_ID=node-1
+NODE_HOST=127.0.0.1
+NODE_PORT=7001
+SWEEP_INTERVAL_MS=10000
+MAX_CONNECTIONS=64
+AUTH_TIMEOUT_MS=5000
+IDLE_TIMEOUT_MS=60000
+MAX_AUTH_FAILURES=5
+VITE_API_URL=http://localhost:3000
+BENCHMARK_URL=http://127.0.0.1:3000
+BENCHMARK_QUERIES=javascript,react,node.js,c++,algorithms
+BENCHMARK_CONCURRENCY=8
+BENCHMARK_DURATION_S=
+BENCHMARK_ITERATIONS=100
+BENCHMARK_WARMUP=10
+SEED_INPUT=./corpus.json
+GATEWAY_BIND=127.0.0.1
+PROD_NODE_PORT_BASE=7001
+DEMO_NODE_PORT_BASE=7001
+DEMO_API_PORT=3000
+DEMO_FRONTEND_PORT=5173
+DEMO_NODE_SECRET=replace-with-demo-secret
+DEMO_CACHE_NODE_TIMEOUT_MS=500
+SEED_DOCUMENT_COUNT=22000
+SEED_OUTPUT=./corpus.seed.json
+SEED_DOCUMENT_COUNT=22000
+MONGODB_TIMEOUT_MS=10000
 ```
 
-Run local gateway:
+## 5. Tests
+
+Baseline before mutation: 28 tests passed, 0 failed.
+
+Final backend suite: 39 tests passed, 0 failed.
+
+Frontend lint: passed with 0 warnings.
+
+Frontend build with `VITE_API_URL=http://localhost:3000`: passed.
+
+Missing `VITE_API_URL` in a production build: failed clearly with
+`VITE_API_URL is required for production frontend builds`.
+
+Weak production startup: failed clearly and exited 1 because `NODE_SECRET` was shorter than 24 characters.
+
+Live demo smoke: `npm run demo` started the three cache nodes, gateway and Vite frontend; `/healthz`, `/api/search?q=javascript` and the frontend root returned success.
+
+Docker: not run because Docker is unavailable in this environment.
+
+Live Atlas operations: not run without credentials.
+
+Live benchmark 429 behavior: not run against a deliberately rate-limited external gateway.
+
+## 6. Edited and Added Tests
+
+Existing tests edited:
+
+- `test/gateway-cluster.test.js`: key expectations now include corpus fingerprint; health-threshold variables and readiness waiting preserve node-loss timing.
+- `test/remote-cache.test.js`: threshold 1 and recovery threshold 1 added to existing flapping test.
+- `test/single-node.test.js`: added CORS, health, admin values, production 403, document pagination and capped pagination assertions.
+
+No existing test was deleted or weakened. The intentional oversized-overwrite rule remains covered.
+
+Added `test/hardening.test.js` covers central config, origin/trust parsing, logger redaction, Unicode tokenizer, corpus fingerprint, benchmark aggregation and Atlas seeding batching.
+
+## 7. Copy-Paste Verification Commands
+
+Write without a token:
 
 ```bash
-npm start
+curl -i -X POST http://127.0.0.1:3000/api/documents \
+  -H 'Content-Type: application/json' \
+  -d '{"title":"Blocked","text":"Blocked"}'
 ```
 
-Run the complete local cluster demo:
+Write with an admin token:
 
 ```bash
-npm run demo
+curl -i -X POST http://127.0.0.1:3000/api/documents \
+  -H 'Content-Type: application/json' \
+  -H 'x-admin-token: replace-with-admin-secret' \
+  -d '{"title":"Allowed","text":"Allowed document"}'
 ```
 
-The demo launcher automatically installs missing backend or frontend dependencies, verifies all required ports, starts three authenticated cache nodes, starts the gateway with cluster routing and a local CORS allowlist, waits for both HTTP services to become reachable, and shuts down all child processes on `Ctrl+C`.
-
-Run tests:
+Production with no admin token:
 
 ```bash
-npm test
+NODE_ENV=production ADMIN_TOKEN='' CORS_ORIGINS=https://example.com \
+  CACHE_MODE=local node server.js
 ```
 
-Build the frontend:
+Origin checks:
 
 ```bash
-npm --prefix frontend run build
+curl -i -H 'Origin: https://blocked.example' \
+  http://127.0.0.1:3000/api/search?q=javascript
+
+curl -i -H 'Origin: https://allowed.example' \
+  http://127.0.0.1:3000/api/search?q=javascript
 ```
 
-## 7. Docker Deployment
-
-Build and start the three-node Docker cluster:
+Health:
 
 ```bash
-NODE_SECRET=replace-me \
-ADMIN_TOKEN=replace-me \
-CORS_ORIGINS=http://localhost:5173 \
-docker compose up --build
+curl -fsS http://127.0.0.1:3000/healthz
 ```
 
-The Compose file starts:
-
-- `node-a` on port `7001`
-- `node-b` on port `7002`
-- `node-c` on port `7003`
-- the gateway on port `3000`
-
-Each cache node is assigned a `128M` memory limit and a 64 MB configured cache byte limit by default.
-
-## 8. Seed and Benchmark Commands
-
-Generate the default 22,000-document corpus:
+Capped/uncapped pagination:
 
 ```bash
-npm run seed
+curl -fsS 'http://127.0.0.1:3000/api/search?q=javascript&limit=10&page=60'
+curl -fsS 'http://127.0.0.1:3000/api/documents?page=2&limit=25'
 ```
 
-Generate a custom corpus:
+MISS then HIT:
 
 ```bash
-SEED_DOCUMENT_COUNT=25000 SEED_OUTPUT=corpus-large.json npm run seed
+curl -i 'http://127.0.0.1:3000/api/search?q=javascript&bypass=1'
+curl -i 'http://127.0.0.1:3000/api/search?q=javascript'
 ```
 
-Benchmark the gateway:
+Weak production secret:
 
 ```bash
+NODE_ENV=production CACHE_MODE=cluster \
+  NODES=a@127.0.0.1:7001 NODE_SECRET=weak \
+  CORS_ORIGINS=https://example.com node server.js
+```
+
+Benchmark invalid-run check:
+
+```bash
+SEARCH_RATE_LIMIT=1 API_RATE_LIMIT=1 npm start
 BENCHMARK_URL=http://127.0.0.1:3000 \
-BENCHMARK_ITERATIONS=100 \
-BENCHMARK_QUERY=javascript \
-npm run benchmark
+BENCHMARK_ITERATIONS=100 npm run benchmark
 ```
 
-The benchmark output includes mean, p50, p95, and p99 latency.
+## 8. Assumptions, Risks and Follow-ups
 
-## 9. Verification Record
+Assumptions:
 
-### Baseline before mutation
+- MongoDB is available only when `MONGODB_URI` is configured.
+- A public dashboard receives read-only behavior unless the React user explicitly enters the admin token.
+- Production is fail-fast for weak cluster node secrets and missing CORS origins.
+- Docker memory limits are host-dependent and should be load-tested.
 
-- Backend: 27 tests passed, 0 failed.
-- Frontend: production build succeeded.
+Risks:
 
-The baseline covered cache-node protocol, TTL, byte limits, authentication, TCP framing, hash-ring behavior, node loss/recovery, gateway HTTP behavior, MongoDB startup behavior, and write-through invalidation.
+- Live Atlas atomic-ID and document-seed behavior needs credentials and a real collection.
+- Docker Compose requires Docker or a compatible Compose implementation.
+- Node 22 is specified as the container/runtime target; the current environment uses Node 24 and reported a package engine warning.
+- Benchmark validity depends on gateway rate-limit configuration.
 
-### Verification after mutation
+Suggested follow-ups:
 
-Post-change verification observed in this session:
-
-- `npm test`: 28 tests passed, 0 failed.
-- `npm --prefix frontend run build`: succeeded; 16 modules transformed and assets emitted.
-- Seed smoke test: `SEED_DOCUMENT_COUNT=100` generated a valid JSON array of 100 documents.
-- Demo launcher smoke test: `npm run demo` started three cache nodes, the cluster gateway, and Vite frontend; `/api/health`, `/api/search?q=javascript`, and the frontend root returned successful responses.
-- Docker Compose configuration check: skipped because Docker is unavailable in the execution environment.
-- Cluster routing, cache recovery, compact payload caching, and admin authentication are covered by passing Node tests.
-
-## 10. Deployment Status
-
-The repository includes Docker Compose configuration and an environment-based gateway configuration suitable for container deployment.
-
-The following cloud operations were not completed because they require external accounts and credentials:
-
-- Netlify frontend deployment.
-- Atlas database provisioning and network allowlisting.
-- Oracle infrastructure/container deployment.
-- Domain, TLS, secrets manager, and production CORS setup.
-
-Before production deployment:
-
-1. Set a strong `NODE_SECRET`.
-2. Set a strong `ADMIN_TOKEN`.
-3. Restrict `CORS_ORIGINS` to the deployed frontend origin.
-4. Use a secret manager or runtime environment; never commit `.env`.
-5. Provision Atlas and set `MONGODB_URI` and `MONGODB_DB`.
-6. Restrict TCP cache-node ports to the gateway network.
-7. Configure TLS at the gateway or reverse-proxy edge.
-8. Add container and application log monitoring.
-
-## 11. Remaining Production Work
-
-- Automated CI workflow for tests and frontend build.
-- Production TLS and reverse proxy.
-- Authentication and authorization beyond the administrative token.
-- Production observability, metrics, tracing, and alerting.
-- Automated Atlas seed/migration workflow.
-- Automated benchmark regression thresholds.
-- Cross-node cache replication if required by availability objectives.
-- External hosting, DNS, and certificate provisioning.
+- Provision Atlas and run an authenticated seed.
+- Run Compose and node-loss/recovery checks on a real Docker host.
+- Add external TLS and observability.
+- Deploy the Vite frontend to Vercel with `VITE_API_URL`.
+- Add package vulnerability remediation only after dependency-impact review.
