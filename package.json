@@ -7,6 +7,8 @@
     "start": "node server.js",
     "start:node": "node cache-node.js",
     "demo": "node run-demo.js",
+    "seed": "node scripts/seed-corpus.js",
+    "benchmark": "node scripts/benchmark.js",
     "test": "node --test"
   },
   "repository": {

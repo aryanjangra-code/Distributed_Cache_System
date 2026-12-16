@@ -18,6 +18,7 @@ async function createMongoDocumentStore({ uri, dbName = 'distributed_cache' }) {
     const client = new MongoClient(uri);
     await client.connect();
     const collection = client.db(dbName).collection('documents');
+    const metadataCollection = client.db(dbName).collection('metadata');
 
     return {
         async loadDocuments() {
@@ -38,6 +39,21 @@ async function createMongoDocumentStore({ uri, dbName = 'distributed_cache' }) {
                 $or: [{ _id: id }, { id }]
             });
             return result.deletedCount === 1;
+        },
+
+        async loadCacheCorpusVersion() {
+            const metadata = await metadataCollection.findOne({ _id: 'cache-corpus-version' });
+            return Number.isSafeInteger(metadata?.value) && metadata.value >= 1
+                ? metadata.value
+                : 1;
+        },
+
+        async saveCacheCorpusVersion(version) {
+            await metadataCollection.updateOne(
+                { _id: 'cache-corpus-version' },
+                { $set: { value: version } },
+                { upsert: true }
+            );
         },
 
         close() {

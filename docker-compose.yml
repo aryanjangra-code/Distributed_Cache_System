@@ -1,0 +1,75 @@
+services:
+  cache-a:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    environment:
+      NODE_ID: node-a
+      NODE_HOST: 0.0.0.0
+      NODE_PORT: 7001
+      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    ports:
+      - "7001:7001"
+
+  cache-b:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    environment:
+      NODE_ID: node-b
+      NODE_HOST: 0.0.0.0
+      NODE_PORT: 7002
+      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    ports:
+      - "7002:7002"
+
+  cache-c:
+    build:
+      context: .
+      dockerfile: Dockerfile.node
+    environment:
+      NODE_ID: node-c
+      NODE_HOST: 0.0.0.0
+      NODE_PORT: 7003
+      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      CACHE_CAPACITY: ${CACHE_CAPACITY:-1000}
+      CACHE_MAX_BYTES: ${CACHE_MAX_BYTES:-67108864}
+    deploy:
+      resources:
+        limits:
+          memory: 128M
+    ports:
+      - "7003:7003"
+
+  gateway:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      PORT: 3000
+      CACHE_MODE: cluster
+      NODES: node-a@cache-a:7001,node-b@cache-b:7002,node-c@cache-c:7003
+      NODE_SECRET: ${NODE_SECRET:-dev-secret}
+      CACHE_TTL_MS: ${CACHE_TTL_MS:-300000}
+      ADMIN_TOKEN: ${ADMIN_TOKEN:-}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      MONGODB_URI: ${MONGODB_URI:-}
+      MONGODB_DB: ${MONGODB_DB:-distributed_cache}
+    ports:
+      - "3000:3000"
+    depends_on:
+      - cache-a
+      - cache-b
+      - cache-c

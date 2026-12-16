@@ -136,7 +136,7 @@ test('gateway serves searches through three cache nodes and continues on origin 
         assert.equal(health.cache.mode, 'cluster');
 
         const queries = ['javascript', 'react', 'node.js', 'c++', 'algorithms', 'design', 'easier'];
-        const keyFor = (query) => `search:${normalizeQuery(query).join(' ')}`;
+        const keyFor = (query) => `search:v${1}:${normalizeQuery(query).join(' ')}`;
         const hashRing = new HashRing(parseNodes(process.env.NODES), { vnodes: 96 });
         const firstQuery = queries[0];
         const failedNodeId = hashRing.getNode(keyFor(firstQuery)).id;

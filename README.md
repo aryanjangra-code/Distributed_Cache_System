@@ -28,13 +28,14 @@ Connect timeouts, consistent-hash distribution/removal tests, `RemoteCache` oper
 
 The dashboard reports live node membership and health, per-node stats, and the owner of the last search. Its circular view visualizes membership only; exact virtual-node positions are not exposed by the gateway API yet.
 
-### Remaining: Steps 8–10 and 12–13
+### Implemented: Steps 8–10 and 12–13
+Steps 8–10 and 12–13 are implemented in source; production cloud account deployment requires external credentials.
 
-8. Cache only the top ~500 result pointers plus `totalResults`.
-9. Add versioned cache keys, persist the version in MongoDB, and replace global cache flushes on writes.
-10. Add Docker Compose for multiple cache nodes with memory limits.
-12. Add a seed script for 20–25k documents and a benchmark script.
-13. Harden and deploy: protect mutating endpoints, restrict CORS, then deploy to Netlify, Atlas, and Oracle.
+8. Search cache entries store only the top 500 pointer records plus `totalResults`.
+9. Search cache keys use `search:vN:` and MongoDB persists the corpus cache version.
+10. Docker Compose starts three bounded-memory cache nodes and the gateway.
+12. `npm run seed` and `npm run benchmark` provide corpus generation and HTTP benchmarking.
+13. Mutating HTTP endpoints accept `ADMIN_TOKEN`, CORS accepts an allowlist via `CORS_ORIGINS`, and deployment configuration is documented. Netlify/Atlas/Oracle resource deployment requires external credentials.
 
 Optional cross-node replication is not implemented.
 

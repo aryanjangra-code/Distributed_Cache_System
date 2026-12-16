@@ -262,6 +262,40 @@ test('gateway /api/search handles MISS -> HIT reuse, BYPASS, pagination, and val
     });
 });
 
+test('gateway caches compact search payloads and admin mutations require a token', async () => {
+    resetCorpus();
+    await withServer({ adminToken: 'test-admin-secret' }, async (baseUrl, cache) => {
+        const first = await fetch(`${baseUrl}/api/search?q=javascript`);
+        assert.equal(first.status, 200);
+        assert.equal(first.headers.get('x-cache'), 'MISS');
+
+        const entry = (await cache.entries()).find((item) =>
+            item.key.startsWith('search:v')
+        );
+        assert.ok(entry);
+        assert.ok(entry.value.pointers);
+        assert.ok(entry.value.pointers.length <= 500);
+        assert.equal(typeof entry.value.totalResults, 'number');
+
+        const unauthorizedCache = await fetch(`${baseUrl}/api/cache`, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ key: 'blocked', value: true })
+        });
+        assert.equal(unauthorizedCache.status, 401);
+
+        const authorizedCache = await fetch(`${baseUrl}/api/cache`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'x-admin-token': 'test-admin-secret'
+            },
+            body: JSON.stringify({ key: 'allowed', value: true })
+        });
+        assert.equal(authorizedCache.status, 201);
+    });
+});
+
 test('gateway /api/cache supports inspect, manual set, resize, delete, and flush', async () => {
     resetCorpus();
     await withServer({}, async (baseUrl) => {

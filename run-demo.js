@@ -1,6 +1,7 @@
 'use strict';
 
 const { spawn } = require('node:child_process');
+const { spawnSync } = require('node:child_process');
 const net = require('node:net');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -73,6 +74,35 @@ function startProcess(name, args, cwd, env) {
     return child;
 }
 
+function ensureDependencies() {
+    const backendEntrypoint = path.join(root, 'node_modules', 'express', 'index.js');
+    const viteEntrypoint = path.join(root, 'frontend', 'node_modules', 'vite', 'bin', 'vite.js');
+
+    const installs = [];
+    if (!fs.existsSync(backendEntrypoint)) installs.push(['Backend', root, ['install']]);
+    if (!fs.existsSync(viteEntrypoint)) installs.push(['Frontend', path.join(root, 'frontend'), ['install']]);
+
+    for (const [name, cwd, args] of installs) {
+        console.log(`Installing ${name.toLowerCase()} dependencies...`);
+        const result = spawnSync('npm', args, {
+            cwd,
+            stdio: 'inherit',
+            env: process.env
+        });
+        if (result.error) throw result.error;
+        if (result.status !== 0) {
+            throw new Error(`${name} dependency installation exited with code ${result.status}`);
+        }
+    }
+
+    if (!fs.existsSync(backendEntrypoint)) {
+        throw new Error('Backend dependencies are missing after npm install.');
+    }
+    if (!fs.existsSync(viteEntrypoint)) {
+        throw new Error('Frontend dependencies are missing after npm install.');
+    }
+}
+
 async function assertPortAvailable(port, name) {
     const server = net.createServer();
     await new Promise((resolve, reject) => {
@@ -129,7 +159,28 @@ async function waitForGateway(url, child, timeoutMs = 45000) {
     throw new Error(`Gateway did not become ready at ${url} within ${timeoutMs}ms`);
 }
 
+async function waitForFrontend(url, child, timeoutMs = 30000) {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+        if (shuttingDown) throw new Error('Startup interrupted');
+        if (!isRunning(child)) throw new Error('Frontend exited before becoming ready');
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 1000);
+        try {
+            const response = await fetch(url, { signal: controller.signal });
+            if (response.ok) return;
+        } catch {
+            // Vite may still be starting.
+        } finally {
+            clearTimeout(timer);
+        }
+        await delay(200);
+    }
+    throw new Error(`Frontend did not become ready at ${url} within ${timeoutMs}ms`);
+}
+
 async function main() {
+    ensureDependencies();
     const apiPort = readPort('DEMO_API_PORT', 3000);
     const frontendPort = readPort('DEMO_FRONTEND_PORT', 5173);
     const nodePortBase = readPort('DEMO_NODE_PORT_BASE', 7001);
@@ -189,12 +240,13 @@ async function main() {
             CACHE_NODE_TIMEOUT_MS: process.env.DEMO_CACHE_NODE_TIMEOUT_MS || '500',
             CACHE_CONNECT_TIMEOUT_MS: process.env.DEMO_CACHE_NODE_TIMEOUT_MS || '500',
             CACHE_HEALTH_INTERVAL_MS: '1000',
-            CACHE_VNODES: '150'
+            CACHE_VNODES: '150',
+            CORS_ORIGINS: process.env.CORS_ORIGINS || `http://${host}:${frontendPort}`
         }
     );
     await waitForGateway(`http://${host}:${apiPort}/api/health`, gateway);
 
-    startProcess(
+    const frontend = startProcess(
         'Frontend',
         [viteEntrypoint, '--host', host, '--port', String(frontendPort), '--strictPort'],
         path.join(root, 'frontend'),
@@ -203,6 +255,7 @@ async function main() {
             VITE_API_URL: `http://${host}:${apiPort}`
         }
     );
+    await waitForFrontend(`http://${host}:${frontendPort}/`, frontend);
 
     console.log('\nCacheGrid demo is ready:');
     console.log(`  Frontend: http://${host}:${frontendPort}`);

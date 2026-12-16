@@ -27,6 +27,8 @@ const MAX_PAGE = 100000;
 const DEFAULT_LIMIT = 10;
 const MAX_LIMIT = 50;
 const MAX_CACHE_VALUE_BYTES = 64 * 1024;
+const MAX_CACHED_RESULT_POINTERS = 500;
+let cacheCorpusVersion = 1;
 
 // ---------- Corpus loading ----------
 
@@ -63,6 +65,13 @@ function loadCorpus(filePath) {
 async function loadStartupCorpus(filePath, documentRepository) {
     if (!documentRepository) return loadCorpus(filePath);
     return validateCorpus(await documentRepository.loadDocuments());
+}
+
+async function bumpCacheCorpusVersion(documentRepository) {
+    cacheCorpusVersion += 1;
+    if (documentRepository && typeof documentRepository.saveCacheCorpusVersion === 'function') {
+        await documentRepository.saveCacheCorpusVersion(cacheCorpusVersion);
+    }
 }
 
 // ---------- Helpers ----------
@@ -102,12 +111,31 @@ function buildApp(
         apiRateLimit = 120,
         logger = console,
         documentRepository = null,
-        cacheMode = cache.mode || 'local'
+        cacheMode = cache.mode || 'local',
+        adminToken = process.env.ADMIN_TOKEN || '',
+        corsOrigins = process.env.CORS_ORIGINS || ''
     } = {}
 ) {
     const app = express();
-    app.use(cors());
+    const allowedOrigins = corsOrigins
+        .split(',')
+        .map((origin) => origin.trim())
+        .filter(Boolean);
+    app.use(cors(allowedOrigins.length
+        ? {
+            origin(origin, callback) {
+                if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+                return callback(new Error('Origin is not allowed'));
+            }
+        }
+        : {}));
     app.use(express.json({ limit: '1mb' }));
+
+    const requireAdmin = (req, res, next) => {
+        if (!adminToken) return next();
+        if (req.get('x-admin-token') === adminToken) return next();
+        return res.status(401).json({ error: 'Admin authentication required' });
+    };
 
     const startedAt = Date.now();
 
@@ -169,18 +197,35 @@ function buildApp(
             return emptyResponse();
         }
 
-        const cacheKey = `search:${tokens.join(' ')}`;
+        const cacheKey = `search:v${cacheCorpusVersion}:${tokens.join(' ')}`;
         const owner = typeof cache.ownerOf === 'function' ? cache.ownerOf(cacheKey) : null;
         let ranked;
+        let totalResults;
         let status;
+        const compactRanked = (rankedResults) => ({
+            totalResults: rankedResults.length,
+            pointers: rankedResults.slice(0, MAX_CACHED_RESULT_POINTERS)
+        });
 
         if (bypass) {
-            ranked = search(rawQuery);
-            await cache.set(cacheKey, ranked);
+            const allRanked = search(rawQuery);
+            const compact = compactRanked(allRanked);
+            ranked = compact.pointers;
+            totalResults = compact.totalResults;
+            await cache.set(cacheKey, compact);
             status = 'bypass';
         } else {
-            const result = await cache.getOrCompute(cacheKey, () => search(rawQuery));
-            ranked = result.value;
+            const result = await cache.getOrCompute(cacheKey, () =>
+                compactRanked(search(rawQuery))
+            );
+            const cached = result.value;
+            if (cached && Array.isArray(cached.pointers)) {
+                ranked = cached.pointers;
+                totalResults = cached.totalResults;
+            } else {
+                ranked = cached;
+                totalResults = cached.length;
+            }
             status = result.status;
         }
 
@@ -196,7 +241,7 @@ function buildApp(
 
         res.set('X-Cache', status.toUpperCase());
         return res.json({
-            totalResults: ranked.length,
+            totalResults,
             page,
             totalPages: Math.ceil(ranked.length / limit),
             limit,
@@ -247,7 +292,7 @@ function buildApp(
         res.json({ stats, entries });
     });
 
-    app.post('/api/cache', apiLimiter, async (req, res) => {
+    app.post('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
         const { key, value, ttlMs } = req.body ?? {};
         if (typeof key !== 'string' || !key.trim()) {
             return res.status(400).json({ error: 'key must be a non-empty string' });
@@ -299,7 +344,7 @@ function buildApp(
         });
     });
 
-    app.patch('/api/cache', apiLimiter, async (req, res) => {
+    app.patch('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
         const { capacity, defaultTtlMs, purgeExpired, resetStats } = req.body ?? {};
         let resized = { evicted: [], expiredKeys: [] };
 
@@ -339,7 +384,7 @@ function buildApp(
         });
     });
 
-    app.delete('/api/cache', apiLimiter, async (req, res) => {
+    app.delete('/api/cache', apiLimiter, requireAdmin, async (req, res) => {
         const key = req.query.key;
         if (typeof key === 'string' && key.length > 0) {
             const deleted = await cache.delete(key);
@@ -362,7 +407,7 @@ function buildApp(
         });
     });
 
-    app.post('/api/documents', apiLimiter, async (req, res) => {
+    app.post('/api/documents', apiLimiter, requireAdmin, async (req, res) => {
         const { title, text } = req.body ?? {};
         const cleanTitle = typeof title === 'string' ? title.trim() : '';
         const cleanText = typeof text === 'string' ? text.trim() : '';
@@ -378,6 +423,7 @@ function buildApp(
         if (documentRepository) {
             await documentRepository.insert(doc);
         }
+        await bumpCacheCorpusVersion(documentRepository);
         indexDocument(doc);
         const invalidatedEntries = await cache.clear();
 
@@ -388,7 +434,7 @@ function buildApp(
         });
     });
 
-    app.delete('/api/documents/:id', apiLimiter, async (req, res) => {
+    app.delete('/api/documents/:id', apiLimiter, requireAdmin, async (req, res) => {
         const rawId = req.params.id;
         const parsedId = /^\d+$/.test(rawId) ? Number(rawId) : rawId;
         const targetId = documentStore.has(parsedId) ? parsedId : rawId;
@@ -400,6 +446,7 @@ function buildApp(
         if (documentRepository && !(await documentRepository.delete(targetId))) {
             return res.status(404).json({ error: `Document ${rawId} not found` });
         }
+        await bumpCacheCorpusVersion(documentRepository);
         removeDocument(targetId);
         const invalidatedEntries = await cache.clear();
         return res.json({
@@ -512,6 +559,9 @@ async function start() {
                 uri: process.env.MONGODB_URI,
                 dbName: process.env.MONGODB_DB || 'distributed_cache'
             });
+            if (typeof documentRepository.loadCacheCorpusVersion === 'function') {
+                cacheCorpusVersion = await documentRepository.loadCacheCorpusVersion();
+            }
         }
 
         corpus = await loadStartupCorpus(corpusPath, documentRepository);
