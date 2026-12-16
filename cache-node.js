@@ -1,8 +1,10 @@
 'use strict';
 
-const crypto = require('node:crypto');
 const net = require('node:net');
 const LRUCache = require('./lru');
+const { secretsMatch } = require('./secret');
+const { readConfig } = require('./config');
+const { createLogger } = require('./logger');
 
 const MAX_REQUEST_LINE_BYTES = 131072; // 128 KB
 const MAX_KEY_BYTES = 1024;
@@ -24,16 +26,6 @@ const PROTOCOL_LIMITS = Object.freeze({
     MAX_CAPACITY
 });
 
-function sha256(value) {
-    return crypto.createHash('sha256').update(value, 'utf8').digest();
-}
-
-// Hash both secrets to 32-byte digests before timingSafeEqual so differing lengths
-// do not throw or leak the configured secret's length via timing.
-function secretsMatch(provided, expected) {
-    if (typeof provided !== 'string' || typeof expected !== 'string') return false;
-    return crypto.timingSafeEqual(sha256(provided), sha256(expected));
-}
 
 function makeError(id, code, message) {
     return {
@@ -70,6 +62,10 @@ function createCacheNode({
     maxBytes = 16 * 1024 * 1024,
     ttlMs = null,
     sweepIntervalMs = DEFAULT_SWEEP_INTERVAL_MS,
+    maxConnections = 64,
+    authTimeoutMs = 5000,
+    idleTimeoutMs = 60000,
+    maxAuthFailures = 5,
     now = Date.now,
     logger = console
 } = {}) {
@@ -79,6 +75,7 @@ function createCacheNode({
     if (!Number.isInteger(sweepIntervalMs) || sweepIntervalMs < 1) {
         throw new RangeError(`sweepIntervalMs must be a positive integer, got ${sweepIntervalMs}`);
     }
+    if (!Number.isInteger(maxConnections) || maxConnections < 1) throw new RangeError('maxConnections must be positive');
 
     const lru = new LRUCache(capacity, { ttlMs, maxBytes, now });
     const startedAt = now();
@@ -114,9 +111,17 @@ function createCacheNode({
                 case 'AUTH': {
                     if (!authRequired) {
                         state.authenticated = true;
+                        if (state.authTimer) {
+                            clearTimeout(state.authTimer);
+                            state.authTimer = null;
+                        }
                         return { id, ok: true };
                     }
                     if (!secretsMatch(req.secret, secret)) {
+                        state.authFailures = (state.authFailures || 0) + 1;
+                        if (state.authFailures >= maxAuthFailures && state.socket) {
+                            state.socket.destroy();
+                        }
                         return makeError(id, 'UNAUTHORIZED', 'Invalid secret');
                     }
                     state.authenticated = true;
@@ -337,6 +342,15 @@ function createCacheNode({
                     };
                 }
 
+                case 'PURGE_EXPIRED': {
+                    return { id, ok: true, removed: lru.purgeExpired() };
+                }
+
+                case 'RESET_STATS': {
+                    lru.resetStats();
+                    return { id, ok: true };
+                }
+
                 default: {
                     return makeError(id, 'UNKNOWN_COMMAND', `Unknown command: ${cmd}`);
                 }
@@ -358,12 +372,26 @@ function createCacheNode({
             socket.destroy();
             return;
         }
-
+        if (sockets.size >= maxConnections) {
+            socket.destroy();
+            return;
+        }
         sockets.add(socket);
-        const connState = { authenticated: !authRequired };
+        const connState = { authenticated: !authRequired, authFailures: 0, socket, authTimer: null };
         let buffer = Buffer.alloc(0);
+        let idleTimer = setTimeout(() => socket.destroy(), idleTimeoutMs);
+        idleTimer.unref();
+        let authTimer = null;
+        if (authRequired) {
+            authTimer = setTimeout(() => socket.destroy(), authTimeoutMs);
+            authTimer.unref();
+            connState.authTimer = authTimer;
+        }
 
         socket.on('data', (chunk) => {
+            clearTimeout(idleTimer);
+            idleTimer = setTimeout(() => socket.destroy(), idleTimeoutMs);
+            idleTimer.unref();
             buffer = buffer.length === 0 ? chunk : Buffer.concat([buffer, chunk]);
 
             while (buffer.length > 0) {
@@ -407,6 +435,8 @@ function createCacheNode({
 
         socket.on('close', () => {
             sockets.delete(socket);
+            clearTimeout(idleTimer);
+            if (connState.authTimer) clearTimeout(connState.authTimer);
         });
 
         socket.on('error', (err) => {
@@ -491,24 +521,25 @@ function readIntEnv(name, fallback, { min, max, allowNull = false } = {}) {
 async function startNode() {
     let node;
     try {
-        const nodeId = (process.env.NODE_ID || 'node-1').trim();
-        const host = (process.env.NODE_HOST || '127.0.0.1').trim();
-        const port = readIntEnv('NODE_PORT', 7001, { min: 0, max: 65535 });
-        const secret = process.env.NODE_SECRET || '';
-        const capacity = readIntEnv('CACHE_CAPACITY', 50, { min: 1, max: MAX_CAPACITY });
-        const maxBytes = readIntEnv('CACHE_MAX_BYTES', 16 * 1024 * 1024, {
-            min: 1,
-            max: MAX_TTL_MS,
-            allowNull: true
-        });
-        const ttlMs = readIntEnv('CACHE_TTL_MS', null, {
-            min: 1,
-            max: MAX_TTL_MS,
-            allowNull: true
-        });
-        const sweepIntervalMs = readIntEnv('SWEEP_INTERVAL_MS', DEFAULT_SWEEP_INTERVAL_MS, {
-            min: 1,
-            max: MAX_TTL_MS
+        const config = readConfig(process.env);
+        const nodeId = config.nodeId;
+        const host = config.nodeHost;
+        const port = config.nodePort;
+        const secret = config.nodeSecret;
+        const capacity = config.cacheCapacity;
+        const maxBytes = config.cacheMaxBytes;
+        const ttlMs = config.cacheTtlMs;
+        const sweepIntervalMs = config.sweepIntervalMs;
+        if (config.production) {
+            const weak = new Set(['', 'dev-secret', 'shared-node-secret', 'replace-me']);
+            if (!secret || secret.length < 24 || weak.has(secret.toLowerCase())) {
+                throw new Error('Invalid production configuration: NODE_SECRET is required and must be strong');
+            }
+        }
+        const nodeLogger = createLogger({
+            level: config.logLevel,
+            logQueries: false,
+            production: config.production
         });
 
         node = createCacheNode({
@@ -519,7 +550,12 @@ async function startNode() {
             capacity,
             maxBytes,
             ttlMs,
-            sweepIntervalMs
+            sweepIntervalMs,
+            maxConnections: config.maxConnections,
+            authTimeoutMs: config.authTimeoutMs,
+            idleTimeoutMs: config.idleTimeoutMs,
+            maxAuthFailures: config.maxAuthFailures,
+            logger: nodeLogger
         });
 
         // Register idempotent signal handlers before advertising readiness on stdout.
@@ -527,7 +563,7 @@ async function startNode() {
         const shutdown = async (signal) => {
             if (shuttingDown) return;
             shuttingDown = true;
-            console.log(`Cache node "${node.nodeId}" shutting down (${signal})...`);
+            nodeLogger.log(`Cache node "${node.nodeId}" shutting down`);
             await node.close();
             process.exit(0);
         };
@@ -535,12 +571,13 @@ async function startNode() {
         process.on('SIGINT', () => shutdown('SIGINT'));
 
         const addr = await node.start();
-        console.log(
+        nodeLogger.log(
             `Cache node "${nodeId}" listening on tcp://${addr.address}:${addr.port} ` +
                 `(capacity=${capacity}, maxBytes=${maxBytes}, auth=${secret ? 'on' : 'off'})`
         );
     } catch (err) {
-        console.error('Cache node startup failed:', err.message);
+        const startupLogger = createLogger({ production: process.env.NODE_ENV === 'production' });
+        startupLogger.error('Cache node startup failed');
         process.exit(1);
     }
 

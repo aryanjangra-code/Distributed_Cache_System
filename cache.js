@@ -119,6 +119,14 @@ class AsyncCache {
         };
     }
 
+    async healthSnapshot() {
+        return {
+            nodeId: 'gateway-local',
+            online: true,
+            checkedAt: Date.now()
+        };
+    }
+
     /**
      * Cache-aside lookup with single-flight coalescing.
      * @returns {Promise<{ value: *, status: 'hit' | 'miss' | 'coalesced' }>}

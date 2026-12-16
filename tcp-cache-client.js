@@ -158,11 +158,11 @@ class TcpCacheClient {
         }
     }
 
-    request(cmd, fields = {}) {
-        return this.connect().then(() => this._sendRequest(cmd, fields));
+    request(cmd, fields = {}, timeoutMs = this.timeoutMs) {
+        return this.connect().then(() => this._sendRequest(cmd, fields, timeoutMs));
     }
 
-    _sendRequest(cmd, fields = {}) {
+    _sendRequest(cmd, fields = {}, timeoutMs = this.timeoutMs) {
         return new Promise((resolve, reject) => {
             if (!this.socket || this.socket.destroyed) {
                 reject(new Error('TCP cache connection is not available'));
@@ -174,7 +174,7 @@ class TcpCacheClient {
             const timer = setTimeout(() => {
                 this.pending.delete(id);
                 reject(new Error(`Cache request timed out after ${this.timeoutMs}ms`));
-            }, this.timeoutMs);
+            }, timeoutMs);
             timer.unref();
 
             this.pending.set(id, { resolve, reject, timer });

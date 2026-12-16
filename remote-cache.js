@@ -23,6 +23,9 @@ class RemoteCache {
         connectTimeoutMs = timeoutMs,
         vnodes = 150,
         healthCheckIntervalMs = 1000,
+        healthTimeoutMs = Math.max(timeoutMs, 500),
+        healthFailThreshold = 3,
+        healthRecoverThreshold = 2,
         defaultTtlMs = null,
         logger = console
     }) {
@@ -39,6 +42,9 @@ class RemoteCache {
             throw new RangeError('healthCheckIntervalMs must be a positive integer');
         }
         this.healthCheckIntervalMs = healthCheckIntervalMs;
+        this.healthTimeoutMs = healthTimeoutMs;
+        this.healthFailThreshold = healthFailThreshold;
+        this.healthRecoverThreshold = healthRecoverThreshold;
         assertValidTtl(defaultTtlMs);
         this.defaultTtlMs = defaultTtlMs;
         this.logger = logger;
@@ -59,6 +65,11 @@ class RemoteCache {
         this._healthCheckTimer.unref();
         this._closed = false;
         this._closePromise = null;
+        this._healthCounters = new Map(parsedNodes.map((node) => [
+            node.id,
+            { failures: 0, successes: 0 }
+        ]));
+        this._resizeCapacity = null;
 
         for (const node of parsedNodes) {
             this.clients.set(
@@ -121,22 +132,36 @@ class RemoteCache {
         this._healthCheckPromise = Promise.all(
             Array.from(this.nodes.entries()).map(async ([nodeId, node]) => {
                 try {
-                    const response = await this.clients.get(nodeId).request('PING');
+                    const response = await this.clients.get(nodeId).request('PING', {}, this.healthTimeoutMs);
                     if (!response.ok || response.nodeId !== nodeId) {
                         throw new Error(
                             response.error?.message ||
                             `unexpected node identity "${response.nodeId}"`
                         );
                     }
-                    return { nodeId, online: true, checkedAt: Date.now() };
+                    const counter = this._healthCounters.get(nodeId);
+                    counter.failures = 0;
+                    counter.successes += 1;
+                    const previous = this.nodeHealth.get(nodeId);
+                    const online = previous?.online
+                        ? true
+                        : counter.successes >= this.healthRecoverThreshold;
+                    if (online) counter.successes = 0;
+                    return { nodeId, online, checkedAt: Date.now() };
                 } catch (error) {
                     const previous = this.nodeHealth.get(nodeId);
-                    if (previous?.online) {
+                    const counter = this._healthCounters.get(nodeId);
+                    counter.successes = 0;
+                    counter.failures += 1;
+                    const online = previous?.online
+                        ? counter.failures < this.healthFailThreshold
+                        : false;
+                    if (previous?.online && !online) {
                         this.logger.error(`Cache node "${nodeId}" is unavailable: ${error.message}`);
                     }
                     return {
                         nodeId,
-                        online: false,
+                        online,
                         checkedAt: Date.now(),
                         error: error.message
                     };
@@ -148,6 +173,12 @@ class RemoteCache {
                 this.nodeHealth.set(node.nodeId, node);
                 if (!previous?.online && node.online) {
                     this.logger.log(`Cache node "${node.nodeId}" is healthy again`);
+                    if (this._resizeCapacity !== null) {
+                        const client = this.clients.get(node.nodeId);
+                        client.request('RESIZE', { capacity: this._resizeCapacity }).catch((error) =>
+                            this.logger.error(`Could not reapply cache capacity: ${error.message}`)
+                        );
+                    }
                 }
             }
             this._syncRingMembership();
@@ -245,29 +276,43 @@ class RemoteCache {
         if (!Number.isInteger(newCapacity) || newCapacity < 1 || newCapacity > MAX_CAPACITY) {
             throw new RangeError(`capacity must be an integer between 1 and ${MAX_CAPACITY}`);
         }
+        this._resizeCapacity = newCapacity;
 
         const results = await Promise.all(
             Array.from(this.clients.entries()).map(async ([nodeId, client]) => {
-                let response;
                 try {
-                    response = await client.request('RESIZE', { capacity: newCapacity });
+                    if (this.nodeHealth.get(nodeId)?.online === false) {
+                        return { nodeId, ok: false, error: 'node offline' };
+                    }
+                    const response = await client.request('RESIZE', { capacity: newCapacity });
+                    if (!response.ok) {
+                        return { nodeId, ok: false, error: response.error?.message || 'request failed' };
+                    }
+                    return { nodeId, ok: true, response };
                 } catch (error) {
-                    throw new Error(`Could not resize cache node "${nodeId}": ${error.message}`, {
-                        cause: error
-                    });
+                    return { nodeId, ok: false, error: error.message };
                 }
-                if (!response.ok) {
-                    throw new Error(
-                        `Could not resize cache node "${nodeId}": ${response.error?.message || 'request failed'}`
-                    );
-                }
-                return response;
             })
         );
-
+        const successful = results.filter((result) => result.ok);
+        const failedNodes = results.filter((result) => !result.ok).map((result) => ({
+            nodeId: result.nodeId,
+            error: result.error
+        }));
+        if (successful.length === 0) {
+            return {
+                evicted: [],
+                expiredKeys: [],
+                perNode: results,
+                failedNodes,
+                error: 'All cache nodes failed'
+            };
+        }
         return {
-            evicted: results.flatMap((result) => result.evicted || []),
-            expiredKeys: results.flatMap((result) => result.expiredKeys || [])
+            evicted: successful.flatMap((result) => result.response.evicted || []),
+            expiredKeys: successful.flatMap((result) => result.response.expiredKeys || []),
+            perNode: results,
+            failedNodes
         };
     }
 
@@ -277,11 +322,40 @@ class RemoteCache {
     }
 
     async purgeExpired() {
-        return 0;
+        let purged = 0;
+        const perNode = await Promise.all(Array.from(this.clients.entries()).map(async ([nodeId, client]) => {
+            if (this.nodeHealth.get(nodeId)?.online === false) {
+                return { nodeId, ok: false, error: 'node offline' };
+            }
+            try {
+                const response = await client.request('PURGE_EXPIRED');
+                if (response.ok) {
+                    purged += response.removed || 0;
+                    return { nodeId, ok: true, removed: response.removed || 0 };
+                }
+                return { nodeId, ok: false, error: response.error?.message || 'UNKNOWN_COMMAND' };
+            } catch (error) {
+                return { nodeId, ok: false, error: error.message };
+            }
+        }));
+        return { purged, perNode, failedNodes: perNode.filter((item) => !item.ok) };
     }
 
     async resetStats() {
         this._coalesced = 0;
+        const perNode = await Promise.all(Array.from(this.clients.entries()).map(async ([nodeId, client]) => {
+            if (this.nodeHealth.get(nodeId)?.online === false) {
+                return { nodeId, ok: false, error: 'node offline' };
+            }
+            try {
+                const response = await client.request('RESET_STATS');
+                if (response.ok) return { nodeId, ok: true };
+                return { nodeId, ok: false, error: response.error?.message || 'UNKNOWN_COMMAND' };
+            } catch (error) {
+                return { nodeId, ok: false, error: error.message };
+            }
+        }));
+        return { perNode, failedNodes: perNode.filter((item) => !item.ok) };
     }
 
     async keys() {
@@ -354,6 +428,10 @@ class RemoteCache {
             inflight: this._inflight.size,
             perNode
         };
+    }
+
+    async healthSnapshot() {
+        return Array.from(this.nodeHealth.values()).map((health) => ({ ...health }));
     }
 
     async getOrCompute(key, compute, ttlMs) {
