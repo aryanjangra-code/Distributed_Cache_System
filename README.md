@@ -132,23 +132,3 @@ npm run seed:atlas -- --replace --confirm
 
 Use `SEED_INPUT=corpus.json` to select another JSON array file.
 
-## Benchmarking
-
-Start the target gateway with enough search/API rate-limit capacity, then:
-
-```bash
-BENCHMARK_URL=http://127.0.0.1:3000 \
-BENCHMARK_QUERIES='javascript,react,node.js,c++,algorithms' \
-BENCHMARK_CONCURRENCY=8 \
-BENCHMARK_ITERATIONS=100 \
-BENCHMARK_WARMUP=10 \
-npm run benchmark
-```
-
-The benchmark reports separate COLD and WARM phases. COLD requests force recomputation; WARM requests use the normal cache path. If a run returns 429 or 5xx responses it exits non-zero and is not a valid benchmark. Report Node version, cache mode, node count, corpus size and the host/container type honestly.
-
-Docker Compose is a host-agnostic deployment and the `start:prod` free/single-host mode simulates a cluster with three separate loopback processes. It is not evidence of cross-host replication or global availability.
-
-## Deployment
-
-The frontend can be hosted on Vercel. Set `VITE_API_URL` to the gateway origin. Docker Compose or `npm run start:prod` can host the gateway and cache nodes on a suitable host. A production deployment must configure strong secrets, a MongoDB Atlas URI, CORS origins, TLS and private cache-node networking.
