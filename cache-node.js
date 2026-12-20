@@ -440,11 +440,14 @@ function createCacheNode({
         });
 
         socket.on('error', (err) => {
-            sockets.delete(socket);
-            if (err.code !== 'ECONNRESET') {
-                logger.error(`[${nodeId}] Socket error:`, err.message);
-            }
-        });
+    sockets.delete(socket);
+    const quiet = ['ECONNRESET', 'EPIPE', 'ETIMEDOUT'];
+    if (quiet.includes(err.code)) {
+        logger.debug(`[${nodeId}] Socket closed: ${err.code}`);
+    } else {
+        logger.error(`[${nodeId}] Socket error: ${err.code || ''} ${err.message}`);
+    }
+});
     });
 
     function start() {
